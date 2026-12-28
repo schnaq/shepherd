@@ -32,6 +32,10 @@
 #                              the export signs the app with the profile. Combine with the
 #                              ASC_API_KEY_* variables for the upload itself.
 #
+#   CODESIGN_IDENTITY          With PROVISIONING_PROFILE: the certificate's SHA-1, for a keychain
+#                              search list with more than one Apple Distribution certificate.
+#                              testflight.yml passes it. Default: "Apple Distribution".
+#
 # ── Optional environment ─────────────────────────────────────────────────────────────────────
 #
 #   BUILD_NUMBER               CFBundleVersion. Default: UTC time as yyDDDHHMM, e.g. 262921530 —
@@ -151,7 +155,7 @@ if [[ -n "$PROVISIONING_PROFILE" ]]; then
     cp "$EXPORT_OPTIONS" "$MANUAL_OPTIONS"
     /usr/libexec/PlistBuddy \
         -c "Set :signingStyle manual" \
-        -c "Add :signingCertificate string 'Apple Distribution'" \
+        -c "Add :signingCertificate string '${CODESIGN_IDENTITY:-Apple Distribution}'" \
         -c "Add :provisioningProfiles dict" \
         -c "Add :provisioningProfiles:com.schnaq.shepherd.ios string '$PROVISIONING_PROFILE'" \
         "$MANUAL_OPTIONS"

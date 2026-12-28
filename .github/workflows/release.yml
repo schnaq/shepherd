@@ -29,6 +29,8 @@ on:
 concurrency:
   group: release
   cancel-in-progress: false
+  # testflight.yml shares the group; without this a queued run is cancelled by the next one.
+  queue: max
 
 permissions:
   contents: write
@@ -146,8 +148,9 @@ jobs:
       # edited, and the workflow stays a workflow that reads secrets like any other.
       - name: Set up signing
         env:
-          MACOS_DEVID_CERT_P12_BASE64: ${{ secrets.MACOS_DEVID_CERT_P12_BASE64 }}
-          MACOS_DEVID_CERT_PASSWORD: ${{ secrets.MACOS_DEVID_CERT_PASSWORD }}
+          SIGNING_IDENTITY_KIND: Developer ID Application
+          SIGNING_CERT_P12_BASE64: ${{ secrets.MACOS_DEVID_CERT_P12_BASE64 }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_DEVID_CERT_PASSWORD }}
         run: bash "$GITHUB_WORKSPACE/Scripts/ci-signing-setup.sh"
 
       # notarytool wants the App Store Connect key as a file. It is written outside the
@@ -203,17 +206,9 @@ jobs:
         if: ${{ inputs.draft == true }}
         run: echo "::warning::This release is a draft. The Sparkle feed keeps serving the previous release's appcast until it is published."
 
-      # The runner is persistent, so everything this job installed has to come back off it —
-      # on a cancelled or failed run too, which is when leaving a signing key behind would
-      # matter most.
       - name: Remove the signing material
         if: always()
-        run: |
-          original="$(cat "$RUNNER_TEMP/orig-default-keychain" 2>/dev/null || true)"
-          security default-keychain -s "${original:-$HOME/Library/Keychains/login.keychain-db}" 2>/dev/null || true
-          security delete-keychain "$RUNNER_TEMP/release-signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/signing_identity" "$RUNNER_TEMP/signing_keychain" \
-                "$RUNNER_TEMP/orig-default-keychain" "$RUNNER_TEMP/devid.p12"
+        run: bash "$GITHUB_WORKSPACE/Scripts/ci-signing-setup.sh" cleanup
 
       - name: Remove the notarization key
         if: always()
