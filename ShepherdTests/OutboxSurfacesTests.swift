@@ -29,6 +29,9 @@ final class OutboxSurfacesTests: XCTestCase {
     private var everyAction: [OutboxAction] {
         [
             .submitReview(ReviewDraft(prID: "PR_1", verdict: .approve, basedOnHeadOid: "abc123")),
+            .submitReview(ReviewDraft(prID: "PR_1", verdict: .requestChanges, basedOnHeadOid: "abc123")),
+            .submitReview(ReviewDraft(prID: "PR_1", verdict: .comment, basedOnHeadOid: "abc123")),
+            .submitReview(ReviewDraft(prID: "PR_1", basedOnHeadOid: "abc123")),
             .replyToComment(commentDatabaseID: 7, body: "thanks"),
             .resolveThread(threadID: "PRRT_1"),
             .unresolveThread(threadID: "PRRT_1"),

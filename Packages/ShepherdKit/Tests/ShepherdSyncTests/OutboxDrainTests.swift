@@ -117,7 +117,9 @@ final class OutboxDrainTests: XCTestCase {
                 files: [ChangedFile(path: "Sources/A.swift", status: .modified)]
             )
         )
-        try await store.setFileViewed(prID: "PR_1", path: "Sources/A.swift", headRefOid: "head-1", isViewed: viewed)
+        try await store.setFileViewed(
+            prID: "PR_1", path: "Sources/A.swift", headRefOid: "head-1", blobSha: nil, isViewed: viewed
+        )
     }
 
     func testAViewedTickIsSentForThePullRequestAndTheRowIsRemoved() async throws {
@@ -2174,5 +2176,100 @@ final class OutboxDrainTests: XCTestCase {
         let row = try await store.outboxItem(id: id)
         XCTAssertEqual(row?.state, .pending)
         XCTAssertEqual(OutboxWriteOutcome(row: row), .queued)
+    }
+
+    // MARK: - Backoff after a lost connection
+
+    func testOnlyTransportFailuresAreMadeDueAtOnce() async throws {
+        let github = MockGitHub()
+        let store = try DatabaseManager.inMemory()
+        for (thread, error) in [
+            ("offline", GitHubError.transport(message: "gone")),
+            ("limited", .rateLimited(retryAfter: nil, resetAt: nil)),
+        ] {
+            let id = try await enqueue(.resolveThread(threadID: thread), in: store)
+            for _ in 0..<3 {
+                try await store.markOutboxItemFailed(
+                    id: id, error: "x", errorCode: error.storageCode, now: now
+                )
+            }
+        }
+        let engine = makeEngine(github: github, store: store)
+
+        await engine.drainOutbox()
+        let early = await github.resolvedThreads
+        XCTAssertEqual(early, [])
+
+        await engine.makeTransportFailuresDue()
+        let attempts = try await store.allOutboxItems().map(\.attemptCount).sorted()
+        XCTAssertEqual(attempts, [1, 3], "tries without a connection use up no limit")
+        await engine.drainOutbox()
+        let resolved = await github.resolvedThreads
+        XCTAssertEqual(resolved, ["offline"])
+    }
+
+    // MARK: - A draft written on while its review waits
+
+    func testSendingAReviewKeepsTheCommentsAddedSinceItWasQueued() async throws {
+        let github = MockGitHub()
+        let store = try DatabaseManager.inMemory()
+        var review = draft(headOid: "head-1")
+        review.comments = [DraftComment(path: "A.swift", line: 1, side: .right, body: "Queued")]
+        try await store.saveDraft(review)
+        _ = try await enqueue(.submitReview(review), in: store)
+        let later = DraftComment(path: "A.swift", line: 2, side: .right, body: "Later")
+        try await store.upsertDraftComment(later, prID: "PR_1", headRefOid: "head-1")
+
+        await github.setHeadOid("head-1", repo: repo, number: 1)
+        await makeEngine(github: github, store: store).drainOutbox()
+
+        let sent = await github.submittedDrafts
+        XCTAssertEqual(sent.first?.comments.map(\.body), ["Queued"])
+        let left = try await store.fetchDraft(prID: "PR_1")
+        XCTAssertEqual(left?.comments.map(\.body), ["Later"])
+        XCTAssertNil(left?.verdict)
+        XCTAssertEqual(left?.summaryBody, "", "the summary went out with the review")
+    }
+
+    func testALostConnectionEndsTheDrainWithoutCountingAnAttemptForTheRest() async throws {
+        let github = MockGitHub()
+        await github.setHeadOid("head-1", repo: repo, number: 1)
+        await github.setSubmitError(.transport(message: "gone"))
+        let store = try DatabaseManager.inMemory()
+        let first = try await enqueue(.submitReview(draft(headOid: "head-1")), in: store)
+        let second = try await enqueue(
+            .submitReview(draft(headOid: "head-1")), in: store, queuedAfter: 1
+        )
+        let third = try await enqueue(.resolveThread(threadID: "PRRT_1"), in: store, queuedAfter: 2)
+
+        await makeEngine(github: github, store: store).drainOutbox()
+
+        for id in [first, second] {
+            let failed = try await store.outboxItem(id: id)
+            XCTAssertEqual(failed?.attemptCount, 1, "one timeout is that write's, two are the connection's")
+        }
+        let untouched = try await store.outboxItem(id: third)
+        XCTAssertEqual(untouched?.state, .pending)
+        XCTAssertEqual(untouched?.attemptCount, 0)
+    }
+
+    func testAViewedTickWaitsForTheFilesOfTheNewHead() async throws {
+        let github = MockGitHub()
+        let store = try DatabaseManager.inMemory()
+        var detail = PullRequestDetail(
+            summary: SyncFixtures.summary(id: "PR_1", number: 1, headRefOid: "head-1"),
+            files: [ChangedFile(path: "Sources/A.swift", status: .modified, blobSha: "blob")]
+        )
+        try await store.savePullRequestDetail(detail)
+        try await store.setFileViewed(
+            prID: "PR_1", path: "Sources/A.swift", headRefOid: "head-1", blobSha: "blob", isViewed: true
+        )
+        detail.summary.headRefOid = "head-2"
+        try await store.savePullRequestSummaries([detail.summary])
+        let id = try await enqueue(.setFileViewed(path: "Sources/A.swift", viewed: true), in: store)
+
+        await makeEngine(github: github, store: store).drainOutbox()
+        let waiting = try await store.outboxItem(id: id)
+        XCTAssertEqual(waiting?.state, .pending, "kept until the files say whether the push changed it")
     }
 }

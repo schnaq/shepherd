@@ -66,12 +66,65 @@ extension DatabaseManager {
         }
     }
 
-    /// Deletes a review draft and its comments.
-    /// - Parameter prID: The pull request's node id.
-    public func deleteDraft(prID: String) async throws {
+    /// Takes what GitHub now has out of a draft, once its review was sent.
+    ///
+    /// The draft stays editable while its review waits in the outbox, so it can hold more than
+    /// what went out. Only a comment that was sent as it stands is deleted — the same comment
+    /// with the same text — and the draft itself only when nothing the user wrote is left.
+    /// - Parameter sent: The snapshot the outbox row carried.
+    public func deleteSentDraft(_ sent: ReviewDraft) async throws {
         try await writer.write { db in
-            try db.execute(sql: "DELETE FROM review_drafts WHERE prID = ?", arguments: [prID])
-            try db.execute(sql: "DELETE FROM draft_comments WHERE prID = ?", arguments: [prID])
+            guard var draft = try DatabaseManager.loadDraft(db, prID: sent.prID) else { return }
+            draft.comments.removeAll { comment in
+                sent.comments.contains { $0.localID == comment.localID && $0.body == comment.body }
+            }
+            if draft.summaryBody == sent.summaryBody { draft.summaryBody = "" }
+            draft.verdict = nil
+            try DatabaseManager.storeOrDeleteDraft(db, draft)
+        }
+    }
+
+    /// Throws a review away, with whatever of it still waits in the outbox — a queued, parked or
+    /// failed row left behind would post the discarded review, now or on a later Retry.
+    /// - Parameter prID: The pull request's node id.
+    /// - Returns: `false` when the review is being sent right now, so it can no longer be taken
+    ///   back; nothing is deleted then.
+    public func discardReview(prID: String) async throws -> Bool {
+        try await writer.write { db in
+            let rows = try String.fetchAll(
+                db,
+                sql: "SELECT state FROM outbox WHERE prID = ? AND kind = 'submitReview'",
+                arguments: [prID]
+            )
+            guard !rows.contains(OutboxState.sending.rawValue) else { return false }
+            try db.execute(
+                sql: "DELETE FROM outbox WHERE prID = ? AND kind = 'submitReview'",
+                arguments: [prID]
+            )
+            try DatabaseManager.deleteDraft(db, prID: prID)
+            return true
+        }
+    }
+
+    /// Stores the summary the user is writing, leaving the draft's comments alone.
+    ///
+    /// One transaction rather than a read and a ``saveDraft(_:)``: the phone saves as it goes to
+    /// the background, which is when it drains the outbox too, and a draft read before the drain
+    /// and saved after it would bring back comments GitHub already has.
+    ///
+    /// An empty text never creates a draft, and deletes one that holds nothing else.
+    /// - Parameters:
+    ///   - body: The summary as Markdown source.
+    ///   - prID: The pull request's node id.
+    ///   - headRefOid: The head commit the draft is based on; used only when the draft has to be
+    ///     created.
+    public func saveDraftSummary(_ body: String, prID: String, headRefOid: String) async throws {
+        try await writer.write { db in
+            var draft = try DatabaseManager.loadDraft(db, prID: prID)
+                ?? ReviewDraft(prID: prID, basedOnHeadOid: headRefOid)
+            draft.summaryBody = body
+            draft.updatedAt = Date()
+            try DatabaseManager.storeOrDeleteDraft(db, draft)
         }
     }
 
@@ -79,8 +132,8 @@ extension DatabaseManager {
     /// - Parameters:
     ///   - comment: The comment to store.
     ///   - prID: The pull request's node id.
-    ///   - headRefOid: The head commit the draft is based on; used only when the draft has to
-    ///     be created.
+    ///   - headRefOid: The head commit the comment was written on. The draft is based on it when it
+    ///     has to be created or holds no comment yet: a saved summary alone is anchored to nothing.
     public func upsertDraftComment(
         _ comment: DraftComment,
         prID: String,
@@ -107,6 +160,12 @@ extension DatabaseManager {
                 sql: "SELECT COUNT(*) FROM draft_comments WHERE prID = ?",
                 arguments: [prID]
             ) ?? 0
+            if nextIndex == 0 {
+                try db.execute(
+                    sql: "UPDATE review_drafts SET basedOnHeadOid = ? WHERE prID = ?",
+                    arguments: [headRefOid, prID]
+                )
+            }
             try DraftCommentRecord(
                 prID: prID,
                 comment: comment,
@@ -156,6 +215,21 @@ extension DatabaseManager {
                 comment: comment,
                 sortIndex: index
             ).save(db)
+        }
+    }
+
+    /// Deletes a draft with its comments, inside a transaction that also settles its outbox row.
+    static func deleteDraft(_ db: Database, prID: String) throws {
+        try db.execute(sql: "DELETE FROM review_drafts WHERE prID = ?", arguments: [prID])
+        try db.execute(sql: "DELETE FROM draft_comments WHERE prID = ?", arguments: [prID])
+    }
+
+    /// Stores a draft, or deletes it when nothing the user wrote is left in it.
+    static func storeOrDeleteDraft(_ db: Database, _ draft: ReviewDraft) throws {
+        if draft.isEmpty {
+            try deleteDraft(db, prID: draft.prID)
+        } else {
+            try storeDraft(db, draft)
         }
     }
 

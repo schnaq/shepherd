@@ -26,6 +26,7 @@ final class InboxIgnoreListTests: XCTestCase {
         // put away, so it is not stale any more and the list stops hiding it.
         let requested = row(id: "pr-1", relations: [.reviewRequested])
         XCTAssertFalse(list.hides(requested))
+        XCTAssertFalse(InboxIgnoreList.canHide(requested), "so no app offers to hide it")
     }
 
     func testAnApprovedReviewRequestStaysHidden() {

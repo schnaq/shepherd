@@ -98,12 +98,18 @@ public struct InboxIgnoreList: Sendable, Codable, Hashable {
         entries.removeAll()
     }
 
+    /// Whether hiding a row would take it off the inbox: not while somebody is waiting for the
+    /// user's review of it. The apps ask this before they offer *Hide*, so that none of them says
+    /// a row is hidden that ``filter(_:)`` keeps.
+    /// - Parameter row: The row.
+    public static func canHide(_ row: PullRequestSummary) -> Bool { !row.needsMyReview }
+
     /// Whether the inbox should leave a row out.
     /// - Parameter row: The row.
     /// - Returns: `true` when it is on the list and nobody is waiting on the user for it.
     public func hides(_ row: PullRequestSummary) -> Bool {
         guard ids.contains(row.id) else { return false }
-        return !row.needsMyReview
+        return Self.canHide(row)
     }
 
     /// Drops the hidden rows from a list of rows.
@@ -112,6 +118,6 @@ public struct InboxIgnoreList: Sendable, Codable, Hashable {
     public func filter(_ rows: [PullRequestSummary]) -> [PullRequestSummary] {
         guard !entries.isEmpty else { return rows }
         let hidden = ids
-        return rows.filter { !hidden.contains($0.id) || $0.needsMyReview }
+        return rows.filter { !hidden.contains($0.id) || !Self.canHide($0) }
     }
 }

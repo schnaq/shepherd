@@ -158,6 +158,8 @@ public actor SyncEngine {
     private var sweepRequested = false
     /// The same guard for the outbox drain, which has three callers that routinely overlap.
     private var isDraining = false
+    /// The head at which GitHub refused a pull request's detail for good, by slug.
+    private var refusedDetailHeads: [String: String] = [:]
     private var drainRequested = false
     /// Callers waiting for the running sweep or drain to finish (`awaitingInFlight: true`).
     var sweepWaiters = RunWaiters()
@@ -577,6 +579,16 @@ public actor SyncEngine {
         // section back — it is inbox data, and nobody is waiting on a diff the same way.
         await runIssueSweep()
 
+        // The row carries its new head since the save above, so a detail fetch that failed or was
+        // cut off would never be repeated for looking unchanged; the store knows whose files it has.
+        // Not one GitHub refused for good at this very head: that is several requests a sweep for
+        // the same refusal, until the head moves, the app is relaunched, or the user reloads.
+        let queued = Set(needsDetail.map(\.id))
+        let outdated = try await store.pullRequestIDsWithOutdatedDetail().subtracting(queued)
+        needsDetail += current.filter {
+            outdated.contains($0.id) && refusedDetailHeads[$0.slug] != $0.headRefOid
+        }
+
         try await fetchDetails(for: needsDetail)
         try Task.checkCancellation()
         try? await store.setSyncState(
@@ -663,6 +675,14 @@ public actor SyncEngine {
 
             for failure in failures {
                 emit(.syncFailed(failure))
+                guard case .pullRequestDetail(let slug) = failure.context else { continue }
+                switch failure.error {
+                case .notFound, .forbidden, .validationFailed, .decoding, .responseTooLarge:
+                    refusedDetailHeads[slug] = chunk.first { $0.slug == slug }?.headRefOid
+                default:
+                    // Everything else may pass, a GraphQL error in a 200 answer included.
+                    break
+                }
             }
         }
     }
@@ -982,6 +1002,9 @@ public actor SyncEngine {
         case dropped
     }
 
+    /// Why a viewed tick waits: the files it is about have not been fetched for the current head.
+    private struct FilesNotFetched: Error {}
+
     /// Sends everything in the outbox that is due.
     ///
     /// Before submitting a review the current head commit is re-read and compared against the
@@ -1018,6 +1041,17 @@ public actor SyncEngine {
         } while drainRequested && !Task.isCancelled
     }
 
+    /// Makes the writes that wait only because the network was gone due at once.
+    ///
+    /// For the moments that say it may be back, or that this is the last chance to send: the
+    /// phone returning to the foreground, leaving it, and a pull-to-refresh. Called before the
+    /// drain. A write GitHub answered — a rate limit, a server error — keeps its backoff.
+    public func makeTransportFailuresDue() async {
+        try? await store.makeOutboxItemsDue { code in
+            if case .transport? = GitHubError(storageCode: code) { true } else { false }
+        }
+    }
+
     private func performDrain() async {
         let items: [OutboxItem]
         do {
@@ -1033,6 +1067,7 @@ public actor SyncEngine {
         }
 
         var index = 0
+        var lostConnections = 0
         while index < items.count {
             if Task.isCancelled { break }
             let item = items[index]
@@ -1061,6 +1096,13 @@ public actor SyncEngine {
                 }
             } catch let error as GitHubError {
                 await handleOutboxFailure(item, error: error)
+                // Two of them are the connection rather than one write that always times out: the
+                // rest are released below, attempts uncounted, instead of each spending the
+                // phone's few seconds of background time on the same timeout.
+                if case .transport = error {
+                    lostConnections += 1
+                    if lostConnections == 2 { break }
+                }
             } catch let undecided as ReplayUndecided {
                 // Rescheduled without a word until the limit, then failed so the user decides.
                 // The read's own refusal is what is stored, its English text beside its code, so
@@ -1194,7 +1236,7 @@ public actor SyncEngine {
         case .submitReview(let draft):
             if try await previousAttemptLanded(item) {
                 await captureBaseline(for: item, draft: draft)
-                try await store.deleteDraft(prID: item.prID)
+                try await store.deleteSentDraft(draft)
                 return .sent
             }
             // *Send anyway* (ADR 0006's 2026-10-29 amendment) skips the check for this one send:
@@ -1225,7 +1267,7 @@ public actor SyncEngine {
                 // skips the replay check, submit it a second time (ADR 0044).
             }
             await captureBaseline(for: item, draft: draft)
-            try await store.deleteDraft(prID: item.prID)
+            try await store.deleteSentDraft(draft)
             return .sent
 
         case .replyToComment(let commentDatabaseID, let body):
@@ -1292,6 +1334,15 @@ public actor SyncEngine {
             // GitHub's checkbox there, and an alert per `a` press about a copy the reviewer
             // never asked to keep would be noise. Retryable failures back off, quietly too
             // (``OutboxAction/isBackgroundSync``).
+            // While the stored files are an older head's, nobody can tell whether a push changed
+            // the file, so the row waits for them — a few attempts long, because a pull request
+            // that was closed in the meantime never gets them. Then it goes unsent, never on a guess.
+            if try await store.pullRequestIDsWithOutdatedDetail().contains(item.prID) {
+                // A stored code means the last try failed at GitHub or on the way there, not here.
+                guard item.attemptCount < Self.replayUndecidedAttemptLimit || item.lastErrorCode != nil
+                else { return .dropped }
+                throw FilesNotFetched()
+            }
             guard let viewed = try await store.viewedDecision(prID: item.prID, path: path) else {
                 return .dropped
             }

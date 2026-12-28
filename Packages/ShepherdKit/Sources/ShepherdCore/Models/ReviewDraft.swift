@@ -106,8 +106,12 @@ public struct ReviewDraft: Sendable, Codable, Hashable, Identifiable {
 
     /// Whether the draft carries nothing worth submitting.
     public var isEmpty: Bool {
-        verdict == nil && comments.isEmpty
-            && summaryBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        verdict == nil && comments.isEmpty && !hasSummary
+    }
+
+    /// Whether there is any summary text to post.
+    public var hasSummary: Bool {
+        !summaryBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// The draft a one-click verdict amounts to.
@@ -130,19 +134,19 @@ public struct ReviewDraft: Sendable, Codable, Hashable, Identifiable {
     ///   - verdict: The verdict to record.
     ///   - summary: The pull request the draft belongs to.
     ///   - existing: The draft already on disk, if any.
-    ///   - body: A summary body to set; an empty string leaves the existing one alone.
+    ///   - body: The summary to set, empty included, or `nil` to leave the existing one alone.
     ///   - now: The modification timestamp.
     /// - Returns: The draft to persist and enqueue.
     public static func verdict(
         _ verdict: ReviewVerdict,
         on summary: PullRequestSummary,
         existing: ReviewDraft? = nil,
-        body: String = "",
+        body: String? = nil,
         at now: Date = Date()
     ) -> ReviewDraft {
         var draft = existing ?? ReviewDraft(prID: summary.id, basedOnHeadOid: summary.headRefOid)
         draft.verdict = verdict
-        if !body.isEmpty { draft.summaryBody = body }
+        if let body { draft.summaryBody = body }
         draft.updatedAt = now
         if draft.comments.isEmpty || draft.basedOnHeadOid.isEmpty {
             draft.basedOnHeadOid = summary.headRefOid

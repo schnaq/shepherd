@@ -1,6 +1,7 @@
 import Foundation
 
-/// Why GitHub would refuse a review verdict or a merge on this pull request right now.
+/// Why a review verdict or a merge on this pull request is refused right now — by GitHub, or, for
+/// ``outdatedFiles``, by Shepherd.
 ///
 /// Three predicates the app used to re-derive at every button. That is how a merge on a draft
 /// reached the outbox: the review header disabled its Merge button on conflicts only, so a draft
@@ -18,6 +19,9 @@ public enum ReviewActionBlocker: Equatable, Sendable {
     case conflicting
     /// GitHub answers 422 to an approval or a change request on your own pull request.
     case ownPullRequest
+    /// The files on screen are not the head commit's, so the review would be about a diff the
+    /// reviewer was not shown.
+    case outdatedFiles
 }
 
 public extension PullRequestSummary {
@@ -41,5 +45,19 @@ public extension PullRequestSummary {
         if isDraft { return .draft }
         if mergeable == .conflicting { return .conflicting }
         return nil
+    }
+}
+
+public extension PullRequestDetail {
+    /// The summary's ``PullRequestSummary/verdictBlocker``, behind the one only a screen that
+    /// shows the files can have. That one refuses a plain `COMMENT` too: it is pinned to the head
+    /// like every review.
+    var verdictBlocker: ReviewActionBlocker? {
+        showsFilesOfAnotherHead ? .outdatedFiles : summary.verdictBlocker
+    }
+
+    /// The summary's ``PullRequestSummary/mergeBlocker``, behind ``ReviewActionBlocker/outdatedFiles``.
+    var mergeBlocker: ReviewActionBlocker? {
+        showsFilesOfAnotherHead ? .outdatedFiles : summary.mergeBlocker
     }
 }

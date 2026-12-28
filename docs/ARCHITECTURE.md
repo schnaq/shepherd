@@ -543,7 +543,7 @@ Tables mirror core models (`repos`, `pull_requests`, `changed_files`, `review_th
 `etags`, `viewed_files`, `agent_registry_overrides`, `search_index`, `triage_verdicts`,
 `review_snapshots`, `pull_request_outcomes`, `issues`, `issue_search_index`,
 `issue_linked_pull_requests`, `pull_request_closing_issues`, `pull_request_conversations`).
-Append-only migrator — currently `v1` through `v11`. `v3` is the search index (ADR 0019: one
+Append-only migrator — currently `v1` through `v13`. `v3` is the search index (ADR 0019: one
 row per pull request holding the document hash, the model identifier and a `Float32` vector, pruned
 by an `ON DELETE CASCADE` onto `pull_requests` rather than by a sweep of its own); `v4` is
 `triage_verdicts` (ADR 0023: one row per pull request holding `kind`, `risk`, the one-sentence
@@ -610,6 +610,10 @@ and a row is only ever written whole.
 - `review_comments.viewerCanDelete` — whether GitHub lets the viewer delete it.
 - `review_comments.isEdited` — whether it was edited after it was posted.
 - `review_comments.url` — the comment on github.com.
+
+`v13` adds `pull_requests.detailHeadRefOid` (ADR 0006's 2026-12-28 amendment): the head commit the
+stored files were fetched for, `NULL` when unknown. A sweep fetches the detail again wherever it
+differs from `headRefOid`, and the review screen refuses to pin anything to the head until it matches.
 
 `ValueObservation` publishers feed the UI. The **outbox** stores every outbound mutation (submit review, reply,
 resolve, merge, react — and, since ADR 0032's Sprint 4a amendment, comment on / label / assign / close /
@@ -1510,7 +1514,7 @@ layer is only placement.
   waits for the draft observation to have spoken once (`hasObservedDraft`): writing a template into
   `summaryText` while "is there a draft?" is still unknown would also block the arriving draft's own
   summary, which the observation only writes into an empty field. It then asks once per opened
-  review (`hasOfferedTemplate`), so a background refresh cannot put a checklist back that the user
+  review (`offeredTemplate`), so a background refresh cannot put a checklist back that the user
   deleted.
 
 ### All writes go through the outbox

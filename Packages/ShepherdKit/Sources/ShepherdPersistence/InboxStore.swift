@@ -69,7 +69,10 @@ extension DatabaseManager {
     /// it, or, for a parked merge or branch update, until the search stops returning the pull
     /// request (``savePullRequestSummaries(_:pruneMissing:)`` drops those first).
     private static let pruneGuardSQL = """
-        id NOT IN (SELECT prID FROM review_drafts)
+        id NOT IN (
+            SELECT prID FROM review_drafts
+            WHERE verdict IS NOT NULL OR prID IN (SELECT prID FROM draft_comments)
+        )
         AND id NOT IN (
             SELECT prID FROM outbox WHERE state IN ('pending', 'sending', 'conflicted')
         )
@@ -155,6 +158,17 @@ extension DatabaseManager {
     public func pullRequestIDs() async throws -> Set<String> {
         try await writer.read { db in
             Set(try String.fetchAll(db, sql: "SELECT id FROM pull_requests"))
+        }
+    }
+
+    /// Reads the ids of the cached pull requests whose stored files are not their head commit's:
+    /// the detail fetch after a push failed or was cut off, or none was ever stored.
+    public func pullRequestIDsWithOutdatedDetail() async throws -> Set<String> {
+        try await writer.read { db in
+            Set(try String.fetchAll(
+                db,
+                sql: "SELECT id FROM pull_requests WHERE detailHeadRefOid IS NOT headRefOid"
+            ))
         }
     }
 
@@ -277,6 +291,7 @@ extension DatabaseManager {
             record.commitsJSON = ColumnCoding.encodeJSON(detail.commits)
             record.timelineJSON = ColumnCoding.encodeJSON(detail.timeline)
             record.detailFetchedAt = fetchedAt
+            record.detailHeadRefOid = detail.filesHeadRefOid
             try record.save(db)
 
             // A table of its own, so a sweep neither carries it forward nor wipes it. `nil` is a
@@ -471,7 +486,8 @@ extension DatabaseManager {
             timeline: record.timeline,
             checks: checkRecords.map(\.checkRun),
             closingIssues: closingIssueRecords.map(\.reference),
-            conversation: conversation
+            conversation: conversation,
+            filesHeadRefOid: record.detailHeadRefOid ?? ""
         )
     }
 
@@ -523,7 +539,8 @@ extension DatabaseManager {
     ///   - prID: The pull request's node id.
     ///   - path: The file path.
     /// - Returns: `true` or `false`, or `nil` when there is no decision that applies — none was
-    ///   made, a push changed the file since, or the file is no longer in the pull request.
+    ///   made, a push changed the file since, or the file is no longer in the pull request. Only
+    ///   as good as the stored files: ask ``pullRequestIDsWithOutdatedDetail()`` first.
     /// - Throws: A `DatabaseError` when the read fails.
     public func viewedDecision(prID: String, path: String) async throws -> Bool? {
         try await writer.read { db in
@@ -542,14 +559,17 @@ extension DatabaseManager {
 
     /// Records the reviewer's decision that a file is viewed, or not, at a head commit.
     ///
-    /// Kept with the file's blob SHA as the stored detail has it, so it outlives a push that
-    /// leaves the file alone and not one that changes it — what GitHub's own checkbox does
-    /// (``loadPullRequestDetail(_:id:)``). An untick is stored as a decision too, and wins over
-    /// GitHub's tick while it applies (ADR 0028, 2026-11-19 amendment).
+    /// Kept with the blob SHA of the file the reviewer saw, so it outlives a push that leaves the
+    /// file alone and not one that changes it — what GitHub's own checkbox does
+    /// (``loadPullRequestDetail(_:id:)``). From the caller rather than from `changed_files`: a
+    /// sweep may have stored a newer head's files behind the ones on screen. An untick is stored
+    /// as a decision too, and wins over GitHub's tick while it applies (ADR 0028, 2026-11-19
+    /// amendment).
     /// - Parameters:
     ///   - prID: The pull request's node id.
     ///   - path: The file path.
     ///   - headRefOid: The head commit the file was reviewed at.
+    ///   - blobSha: The blob SHA of the file as it was shown, or `nil` when GitHub sent none.
     ///   - isViewed: Whether the file is now viewed.
     ///   - decidedAt: When the reviewer decided. The default is evaluated at the call site, so
     ///     two presses whose writes reach the database out of order still leave the later
@@ -558,6 +578,7 @@ extension DatabaseManager {
         prID: String,
         path: String,
         headRefOid: String,
+        blobSha: String?,
         isViewed: Bool,
         decidedAt: Date = Date()
     ) async throws {
@@ -565,13 +586,13 @@ extension DatabaseManager {
             try db.execute(
                 sql: """
                     INSERT INTO viewed_files (prID, path, headRefOid, viewedAt, blobSha, viewed)
-                    VALUES (?, ?, ?, ?, (SELECT blobSha FROM changed_files WHERE prID = ? AND path = ?), ?)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     ON CONFLICT (prID, path) DO UPDATE SET
                         headRefOid = excluded.headRefOid, viewedAt = excluded.viewedAt,
                         blobSha = excluded.blobSha, viewed = excluded.viewed
                     WHERE excluded.viewedAt >= viewed_files.viewedAt
                     """,
-                arguments: [prID, path, headRefOid, decidedAt.timeIntervalSince1970, prID, path, isViewed]
+                arguments: [prID, path, headRefOid, decidedAt.timeIntervalSince1970, blobSha, isViewed]
             )
         }
     }

@@ -76,17 +76,58 @@ final class ReviewRefusalTests: XCTestCase {
             PullRequestActions.blockerMessage(.draft, slug: slug),
             PullRequestActions.blockerMessage(.conflicting, slug: slug),
             PullRequestActions.blockerMessage(.ownPullRequest, slug: slug),
+            PullRequestActions.blockerMessage(.outdatedFiles, slug: slug),
         ]
 
         for message in messages {
             XCTAssertTrue(message.contains(slug), "a refusal that does not name the pull request")
         }
-        XCTAssertEqual(Set(messages).count, 3, "two blockers must never read the same")
+        XCTAssertEqual(Set(messages).count, 4, "two blockers must never read the same")
         XCTAssertEqual(
             messages[0],
             String(
                 localized: "\(slug) is still a draft — GitHub refuses the merge until it is marked ready for review."
             )
         )
+    }
+
+    // MARK: - One at a time
+
+    func testABulkRunLeavesOutWhatIsAlreadyOnItsWay() {
+        func item(_ action: OutboxAction, state: OutboxState = .pending) -> OutboxItem {
+            OutboxItem(prID: "PR_1", repo: repo, number: 87, action: action, createdAt: Date(), state: state)
+        }
+        let review = OutboxAction.submitReview(ReviewDraft(prID: "PR_1", verdict: .approve, basedOnHeadOid: "head-1"))
+        let merge = OutboxAction.merge(method: "squash", expectedHeadOid: "head-1")
+        let writes = [BulkTriageWrite(item: item(review)), BulkTriageWrite(item: item(merge))]
+
+        XCTAssertEqual(
+            PullRequestActions.sendable(writes, outbox: [item(review, state: .sending)], merged: []),
+            [writes[1]]
+        )
+        // Changes were requested a moment ago: merging now would run over them.
+        let changes = OutboxAction.submitReview(
+            ReviewDraft(prID: "PR_1", verdict: .requestChanges, basedOnHeadOid: "head-1")
+        )
+        XCTAssertEqual(PullRequestActions.sendable(writes, outbox: [item(changes)], merged: []), [])
+        // The waiting approval is of an older commit, so it would be parked and the merge go alone.
+        let stale = OutboxAction.submitReview(
+            ReviewDraft(prID: "PR_1", verdict: .approve, basedOnHeadOid: "head-0")
+        )
+        XCTAssertEqual(PullRequestActions.sendable(writes, outbox: [item(stale)], merged: []), [])
+        // A summary saved with the draft, which the run did not show.
+        let unseen = OutboxAction.submitReview(
+            ReviewDraft(prID: "PR_1", verdict: .approve, summaryBody: "Not sure yet", basedOnHeadOid: "head-1")
+        )
+        XCTAssertEqual(
+            PullRequestActions.sendable([BulkTriageWrite(item: item(unseen)), writes[1]], outbox: [], merged: []),
+            []
+        )
+        // One that was given up on is replaced, so it holds nothing back.
+        XCTAssertEqual(
+            PullRequestActions.sendable(writes, outbox: [item(review, state: .failed), item(merge, state: .conflicted)], merged: []),
+            writes
+        )
+        XCTAssertEqual(PullRequestActions.sendable(writes, outbox: [], merged: ["PR_1"]), [writes[0]])
     }
 }

@@ -205,7 +205,7 @@ struct SubmitReviewSheet: View {
                 .buttonStyle(PrimaryButtonStyle())
                 .keyboardShortcut(.defaultAction)
                 .busy(isSubmitting)
-                .disabled(needsSummary || model.hasEndedOnGitHub || PastedImage.containsPendingUpload(model.summaryText))
+                .disabled(needsSummary || model.hasEndedOnGitHub || model.showsOutdatedFiles || PastedImage.containsPendingUpload(model.summaryText))
                 .help(needsSummary
                     ? String(localized: "Write a summary first — GitHub rejects a “request changes” or “comment” review without one.")
                     : String(localized: "Queue the review"))

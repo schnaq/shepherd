@@ -16,6 +16,10 @@ final class ReviewModel {
     enum Failure: LocalizedError, Equatable {
         /// The comment was anchored to a line that is not part of the diff.
         case lineNotInDiff(line: Int, side: DiffSide)
+        /// The files on screen are not the head commit's (``ReviewActionBlocker/outdatedFiles``).
+        case outdatedFiles(slug: String)
+        /// The review is being sent at this moment, so it cannot be taken back any more.
+        case reviewIsBeingSent
 
         var errorDescription: String? {
             switch self {
@@ -26,6 +30,10 @@ final class ReviewModel {
                 return String(
                     localized: "Line \(line) of the \(sideName) side is not part of this diff. GitHub only accepts comments on lines the patch actually contains."
                 )
+            case .outdatedFiles(let slug):
+                return PullRequestActions.blockerMessage(.outdatedFiles, slug: slug)
+            case .reviewIsBeingSent:
+                return String(localized: "The review is being sent to GitHub right now.")
             }
         }
     }
@@ -365,11 +373,13 @@ final class ReviewModel {
     /// observation only fills an empty field). So "no draft yet" is treated as "not known yet"
     /// until the stream has spoken once.
     private var hasObservedDraft = false
-    /// Whether the per-repository template has already been offered on this screen.
+    /// The per-repository template offered on this screen: `nil` until it was asked for, empty when
+    /// there was none to offer.
     ///
     /// One shot per opened review. Without it, every refresh of the detail would re-fill a summary
-    /// the user had deliberately cleared.
-    private var hasOfferedTemplate = false
+    /// the user had deliberately cleared. The text is kept so that a template nobody touched is not
+    /// saved as a draft (``saveSummary()``).
+    private var offeredTemplate: String?
 
     /// Whether the reviewer picked a round view themselves.
     ///
@@ -578,6 +588,10 @@ final class ReviewModel {
         switch notice {
         case .none, .refreshFailed:
             notice = .refreshFailed(message: message)
+        case .newCommits where pendingDetail?.showsFilesOfAnotherHead == true:
+            // Its Reload is this very fetch (``reloadPendingUpdate()``), so nothing is stranded, and
+            // saying nothing would leave the button looking dead.
+            notice = .refreshFailed(message: message)
         case .newCommits, .merged, .closed:
             return
         }
@@ -589,11 +603,13 @@ final class ReviewModel {
         draftTask = Task { [weak self] in
             for await value in stream {
                 guard let self else { return }
+                // The field follows the store until the reviewer types: a summary saved earlier
+                // comes back, and one that was sent goes. What they typed since is theirs.
+                if self.summaryText == (self.draft?.summaryBody ?? "") {
+                    self.summaryText = value?.summaryBody ?? ""
+                }
                 self.draft = value
                 self.hasObservedDraft = true
-                if self.summaryText.isEmpty, let body = value?.summaryBody, !body.isEmpty {
-                    self.summaryText = body
-                }
                 self.applyReviewTemplateIfNeeded()
             }
         }
@@ -723,7 +739,7 @@ final class ReviewModel {
     ///   - fresh: The detail GitHub just returned.
     /// - Returns: `fresh`, with every file the screen shows viewed or not as the screen has it.
     static func keepingViewed(of shown: PullRequestDetail?, in fresh: PullRequestDetail) -> PullRequestDetail {
-        guard let shown, shown.summary.headRefOid == fresh.summary.headRefOid else { return fresh }
+        guard let shown, shown.filesHeadRefOid == fresh.filesHeadRefOid else { return fresh }
         let onScreen = Dictionary(shown.files.map { ($0.path, $0.isViewed) }) { first, _ in first }
         var kept = fresh
         for index in kept.files.indices {
@@ -778,7 +794,11 @@ final class ReviewModel {
     /// - Returns: What the screen should do with it.
     static func change(shown: PullRequestDetail, fresh: PullRequestDetail) -> ObservedChange {
         guard fresh != shown else { return .unchanged }
-        guard fresh.summary.headRefOid == shown.summary.headRefOid else {
+        // The files' own head as well: when the diff on screen was an older head's, the right files
+        // arriving replace the document under the reviewer just as a push does.
+        guard fresh.summary.headRefOid == shown.summary.headRefOid,
+              fresh.filesHeadRefOid == shown.filesHeadRefOid
+        else {
             return .newCommits(count: newCommitCount(shown: shown.commits, fresh: fresh.commits))
         }
         return .refresh
@@ -859,8 +879,16 @@ final class ReviewModel {
     /// ADR 0028's baseline is not disturbed by this — the round is recomputed against the *stored*
     /// snapshot of the head this reviewer reviewed, which is precisely what has to stay put while
     /// the branch moves on top of it.
+    ///
+    /// An update that has the new head but not its files yet is fetched instead: applying it would
+    /// show the old diff under the new head. The banner stays until that fetch is applied, or says
+    /// that it failed and offers to try again.
     func reloadPendingUpdate() {
         guard let update = pendingDetail else { return }
+        guard !update.showsFilesOfAnotherHead else {
+            load()
+            return
+        }
         apply(update)
     }
 
@@ -895,18 +923,18 @@ final class ReviewModel {
     /// ``ShepherdCore/ReviewTemplate/prefill(templates:repo:draft:summaryText:)``: a pure function,
     /// so the "never overwrite a draft" rule is unit-tested rather than inferred from task ordering.
     private func applyReviewTemplateIfNeeded() {
-        guard !hasOfferedTemplate, hasObservedDraft, let repo = summary?.repo else { return }
+        guard offeredTemplate == nil, hasObservedDraft, let repo = summary?.repo else { return }
         // Asked and answered, whatever the answer is: the template is a *starting point*, so it is
         // offered when the review opens and never again while it stays open. Anything else would
         // let a background refresh put the checklist back after the user deleted it.
-        hasOfferedTemplate = true
-        guard let body = ReviewTemplate.prefill(
+        let body = ReviewTemplate.prefill(
             templates: settings.reviewTemplates,
             repo: repo,
             draft: draft,
             summaryText: summaryText
-        ) else { return }
-        summaryText = body
+        )
+        offeredTemplate = body ?? ""
+        if let body { summaryText = body }
     }
 
     private func apply(_ detail: PullRequestDetail) {
@@ -1191,7 +1219,14 @@ final class ReviewModel {
     /// screens' worth of code apart; it belongs to the pull request rather than to either view,
     /// so it is answered once. `nil` while the detail is still loading, which is the same answer
     /// "nothing would refuse it" gives — neither view offers a verdict before there is a summary.
-    var verdictBlocker: ReviewActionBlocker? { summary?.verdictBlocker }
+    var verdictBlocker: ReviewActionBlocker? { detail?.verdictBlocker }
+
+    /// Why a merge would be refused here, if it would.
+    var mergeBlocker: ReviewActionBlocker? { detail?.mergeBlocker }
+
+    /// Whether the files on screen are another head's, so that nothing may be pinned to this one —
+    /// not even the plain comment ``verdictBlocker`` otherwise leaves open.
+    var showsOutdatedFiles: Bool { detail?.showsFilesOfAnotherHead == true }
 
     /// The sentence the failure *card* shows, or `nil` when the card is not the right surface.
     ///
@@ -1618,9 +1653,6 @@ final class ReviewModel {
             startLine: request.startLine,
             body: trimmed
         )
-        if existing != nil {
-            try await session.database.deleteDraftComment(localID: comment.localID)
-        }
         try await session.database.upsertDraftComment(
             comment,
             prID: prID,
@@ -1635,9 +1667,13 @@ final class ReviewModel {
     /// answers a review containing one with a 422 and drops the *whole* submission — summary
     /// and every other inline comment included — so it is caught here, before the draft is
     /// written, while the user still has the composer open.
+    ///
+    /// A line of another head's diff is refused for the same reason: the comment is pinned to the
+    /// summary's head, where that line can be anything.
     /// - Parameter request: The anchor to check.
-    /// - Throws: ``Failure/lineNotInDiff(line:side:)``.
+    /// - Throws: ``Failure/lineNotInDiff(line:side:)`` or ``Failure/outdatedFiles(slug:)``.
     func validateAnchor(of request: ComposerRequest) throws {
+        if showsOutdatedFiles, let summary { throw Failure.outdatedFiles(slug: summary.slug) }
         // Only the selected file has a reconstruction to check against; a request for any
         // other path cannot be produced by the viewer.
         guard request.path == selectedPath,
@@ -1656,12 +1692,13 @@ final class ReviewModel {
         try await session.database.deleteDraftComment(localID: localID)
     }
 
-    /// Throws away the pending review for a pull request that left the inbox.
+    /// Throws away the pending review, with the outbox row that would still send it.
     ///
     /// The draft outlives the pull-request row it was written against (no foreign key), so
     /// the user needs a way to let go of one they can no longer act on.
+    /// - Throws: ``Failure/reviewIsBeingSent`` when it is too late, and a database error.
     func discardDraft() async throws {
-        try await session.database.deleteDraft(prID: prID)
+        guard try await session.database.discardReview(prID: prID) else { throw Failure.reviewIsBeingSent }
         draft = nil
         summaryText = ""
     }
@@ -1671,8 +1708,7 @@ final class ReviewModel {
     ///   - path: The file path.
     ///   - actions: The write helper (for error toasts).
     func toggleViewed(path: String, actions: PullRequestActions) async {
-        guard let summary else { return }
-        await writeViewed(path, !viewedPaths.contains(path), on: summary, actions: actions)
+        await writeViewed(path, !viewedPaths.contains(path), actions: actions)
     }
 
     /// Ticks or unticks a file on the press, not after the write, and takes it back when the
@@ -1682,13 +1718,18 @@ final class ReviewModel {
     private func writeViewed(
         _ path: String,
         _ isViewed: Bool,
-        on summary: PullRequestSummary,
         actions: PullRequestActions,
         afterTicking: () -> Void = {}
     ) async {
+        guard let detail, let file = detail.files.first(where: { $0.path == path }) else { return }
         setViewed(path, isViewed)
         afterTicking()
-        if await !actions.setFileViewed(path: path, on: summary, isViewed: isViewed) {
+        if await !actions.setFileViewed(
+            file,
+            headRefOid: detail.filesHeadRefOid,
+            on: detail.summary,
+            isViewed: isViewed
+        ) {
             setViewed(path, !isViewed)
         }
     }
@@ -1715,9 +1756,8 @@ final class ReviewModel {
     ///   - path: The file to accept.
     ///   - actions: The write helper (for error toasts).
     func acceptFile(path: String, actions: PullRequestActions) async {
-        guard let summary else { return }
         guard !viewedPaths.contains(path) else { return selectNextUnviewedFile() }
-        await writeViewed(path, true, on: summary, actions: actions, afterTicking: selectNextUnviewedFile)
+        await writeViewed(path, true, actions: actions, afterTicking: selectNextUnviewedFile)
     }
 
     /// Selects the next file that has not been marked seen, searching forward and then wrapping.
@@ -2082,14 +2122,51 @@ final class ReviewModel {
     ///   - actions: The write helper.
     @discardableResult
     func submit(verdict: ReviewVerdict, actions: PullRequestActions) async -> Bool {
-        guard let summary else { return false }
+        guard let summary, !refusesOutdatedFiles(actions) else { return false }
         isSubmitting = true
         defer { isSubmitting = false }
-        let written = await actions.submitReview(on: summary, verdict: verdict, body: summaryText)
-        // The field is emptied only by a write that happened. A verdict GitHub would refuse never
+        let written = await actions.submitReview(
+            on: summary,
+            verdict: verdict,
+            // Before the saved draft was read, an empty field says nothing about its summary.
+            body: hasObservedDraft || !summaryText.isEmpty ? summaryText : nil
+        )
+        // The field is touched only by a write that happened. A verdict GitHub would refuse never
         // reaches ``ReviewDraft``, so this text exists nowhere else — clearing it would throw away
-        // the summary the reviewer just wrote and leave them a toast to read instead of it.
-        if written { summaryText = "" }
+        // the summary the reviewer just wrote and leave them a toast to read instead of it. After
+        // one it shows what the draft holds: nothing once the review was sent, and its text while
+        // it waits.
+        if written {
+            draft = try? await session.database.fetchDraft(prID: prID)
+            summaryText = draft?.summaryBody ?? ""
+        }
         return written
+    }
+
+    /// Says why and answers `true` when the files on screen are another head's, for the presses no
+    /// greyed-out button stands in front of: the shortcuts, and a plain comment.
+    func refusesOutdatedFiles(_ actions: PullRequestActions) -> Bool {
+        guard showsOutdatedFiles, let summary else { return false }
+        actions.toasts.show(
+            Toast(message: PullRequestActions.blockerMessage(.outdatedFiles, slug: summary.slug), kind: .warning)
+        )
+        return true
+    }
+
+    /// Saves the summary being written into the draft: when the submit sheet closes, and when the
+    /// phone's app leaves the screen, from where it can be ended without another word.
+    ///
+    /// Not while a review is being submitted — that write saves the draft itself, and the text
+    /// would come back after GitHub has it.
+    func saveSummary() async {
+        guard !isSubmitting, let summary, summaryText != (draft?.summaryBody ?? ""),
+              draft?.hasSummary == true || summaryText != offeredTemplate
+        else { return }
+        // A failure costs the copy only; the text is still in the field.
+        try? await session.database.saveDraftSummary(
+            summaryText,
+            prID: prID,
+            headRefOid: summary.headRefOid
+        )
     }
 }

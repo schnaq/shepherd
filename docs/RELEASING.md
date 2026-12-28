@@ -448,9 +448,9 @@ ASC_API_KEY_ID=XXXXXXXX ASC_API_ISSUER_ID=<issuer uuid> \
   Scripts/testflight.sh
 ```
 
-With a key that may make profiles but not cloud-managed certificates (what the workflow does) — the team key and the
-team's Apple Distribution certificate kept in Infisical under `/apple`, which made the first
-upload on 2026-10-20 — name an installed App Store profile instead. The certificate (`.p12`) has to
+With a key that may make profiles but not cloud-managed certificates (what the workflow does, and
+what made the first upload on 2026-10-20) — the team key and the team's Apple Distribution
+certificate, the values behind the secrets above — name an installed App Store profile instead. The certificate (`.p12`) has to
 be in a keychain on the search list, and the profile, "Shepherd iOS App Store" (`IOS_APP_STORE`,
 bound to that certificate), was created once through the App Store Connect API and sits in
 `~/Library/Developer/Xcode/UserData/Provisioning Profiles`:

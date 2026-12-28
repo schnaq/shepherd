@@ -154,6 +154,8 @@ struct PullRequestRecord: Codable, FetchableRecord, PersistableRecord {
     var commitsJSON: String?
     var timelineJSON: String?
     var detailFetchedAt: Double?
+    /// The head commit the stored files belong to, or `NULL` when unknown (v13).
+    var detailHeadRefOid: String?
 
     /// Builds a row from an inbox summary, preserving any detail columns already stored.
     init(summary: PullRequestSummary, existing: PullRequestRecord? = nil) {
@@ -196,6 +198,7 @@ struct PullRequestRecord: Codable, FetchableRecord, PersistableRecord {
         self.commitsJSON = existing?.commitsJSON
         self.timelineJSON = existing?.timelineJSON
         self.detailFetchedAt = existing?.detailFetchedAt
+        self.detailHeadRefOid = existing?.detailHeadRefOid
     }
 
     /// Keeps an agent identity a detail fetch read from the commit trailers when a sweep, which

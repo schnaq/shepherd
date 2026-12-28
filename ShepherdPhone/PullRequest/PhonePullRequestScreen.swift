@@ -42,6 +42,7 @@ struct PhoneFilesDestination: Hashable {
 /// keep running under the diff, so `onDisappear` is the wrong signal (the router, which knows when
 /// the pull request leaves the stack, is the right one).
 struct PhonePullRequestScreen: View {
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(PhoneEnvironment.self) private var environment
     @Environment(\.dismiss) private var dismiss
     /// The review model, started by the caller.
@@ -57,8 +58,8 @@ struct PhonePullRequestScreen: View {
     @State private var isCommentSheetPresented = false
     /// Bumped by every write the reviewer will want to feel land (``SwiftUI/View/sensoryFeedback(_:trigger:)``).
     @State private var successes = 0
-    /// The approval the bar's ✓ is waiting to have confirmed.
-    @State private var approvalToConfirm: PullRequestSummary?
+    /// Whether the bar's ✓ is waiting to have its approval confirmed.
+    @State private var isConfirmingApproval = false
 
     var body: some View {
         content
@@ -71,11 +72,13 @@ struct PhonePullRequestScreen: View {
             .navigationDestination(item: $files) { destination in
                 if let path = destination.path {
                     PhoneDiffView(model: model, path: path, revealing: destination.line)
+                        .toastHost()
                 } else {
                     PhoneFilesScreen(model: model)
+                        .toastHost()
                 }
             }
-            .sheet(isPresented: $model.isSubmitSheetPresented) {
+            .sheet(isPresented: $model.isSubmitSheetPresented, onDismiss: saveSummary) {
                 PhoneSubmitReviewSheet(model: model, actions: actions) { successes += 1 }
             }
             // Read again whenever the detail observation writes, so a sheet left open while CI turns
@@ -129,14 +132,20 @@ struct PhonePullRequestScreen: View {
                     if mine != outboxItems { outboxItems = mine }
                 }
             }
+            // A suspended app is ended without notice, and the sheet's text was only in memory.
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active { saveSummary() }
+            }
+            // The question was about the commits on screen when ✓ was tapped; a refresh that brings
+            // others takes it back.
+            .onChange(of: model.summary?.headRefOid) { isConfirmingApproval = false }
             .sensoryFeedback(.success, trigger: successes)
             .confirmationDialog(
-                approvalToConfirm.map { String(localized: "Approve #\(String($0.number))?") } ?? "",
-                isPresented: approvalConfirmationBinding,
-                titleVisibility: .visible,
-                presenting: approvalToConfirm
-            ) { summary in
-                Button(String(localized: "Approve")) { sendApproval(on: summary) }
+                model.summary.map { String(localized: "Approve #\(String($0.number))?") } ?? "",
+                isPresented: $isConfirmingApproval,
+                titleVisibility: .visible
+            ) {
+                Button(String(localized: "Approve")) { sendApproval() }
             }
     }
 
@@ -161,6 +170,13 @@ struct PhonePullRequestScreen: View {
                         write: writeState,
                         onRetry: { Task { await model.session.retryFailedWrites(for: model.prID) } }
                     )
+                    if model.showsOutdatedFiles, !model.isRefreshing {
+                        PhoneStreamNotice(
+                            symbol: "exclamationmark.triangle",
+                            text: PullRequestActions.blockerMessage(.outdatedFiles, slug: summary.slug),
+                            buttonTitle: String(localized: "Reload")
+                        ) { model.load() }
+                    }
                     filesRow(summary)
                     descriptionPost(summary)
                     if model.detail?.conversation?.hasEarlierItems == true {
@@ -184,7 +200,10 @@ struct PhonePullRequestScreen: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
-            .refreshable { await model.reload() }
+            .refreshable {
+                environment.sendWaitingWrites()
+                await model.reload()
+            }
             // The soft edge under the bottom bar's glass, so the text scrolling beneath it fades
             // rather than showing through the verdict capsule.
             .scrollEdgeEffectStyle(.soft, for: .bottom)
@@ -365,14 +384,14 @@ struct PhonePullRequestScreen: View {
         }
         .buttonStyle(.glassProminent)
         .tint(Theme.success)
-        .disabled(summary.mergeBlocker != nil || model.hasEndedOnGitHub || (isOnItsWay && !isMerging))
+        .disabled(model.mergeBlocker != nil || model.hasEndedOnGitHub || (isOnItsWay && !isMerging))
         .accessibilityHint(mergeHint(summary))
     }
 
     /// Why Merge is dark, when it is.
     private func mergeHint(_ summary: PullRequestSummary) -> String {
         if let writeState, writeState.isMergeOnItsWay { return writeState.help }
-        if let blocker = summary.mergeBlocker { return PullRequestActions.blockerMessage(blocker, slug: summary.slug) }
+        if let blocker = model.mergeBlocker { return PullRequestActions.blockerMessage(blocker, slug: summary.slug) }
         return ""
     }
 
@@ -407,25 +426,25 @@ struct PhonePullRequestScreen: View {
     /// keeps them when closed unsent (and a saved draft brings them back), so a summary sent from
     /// here would be one the reviewer cannot see. The sheet opens on Approve with it instead.
     private func approve() {
-        guard !model.hasEndedOnGitHub, !isSubmittingVerdict, let summary = model.summary else { return }
+        guard !model.hasEndedOnGitHub, !isSubmittingVerdict, model.summary != nil else { return }
         guard model.summaryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             requestReview(.approve)
             return
         }
-        approvalToConfirm = summary
+        isConfirmingApproval = true
     }
 
     /// Sends the approval the dialog confirmed.
-    private func sendApproval(on summary: PullRequestSummary) {
+    private func sendApproval() {
         Task {
-            if await actions.submitReview(on: summary, verdict: .approve, body: model.summaryText) {
+            if await model.submit(verdict: .approve, actions: actions) {
                 successes += 1
             }
         }
     }
 
-    private var approvalConfirmationBinding: Binding<Bool> {
-        Binding(get: { approvalToConfirm != nil }, set: { if !$0 { approvalToConfirm = nil } })
+    private func saveSummary() {
+        Task { await model.saveSummary() }
     }
 
     /// Opens the submit sheet on a verdict — never on a pull request GitHub has already ended.

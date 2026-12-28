@@ -335,6 +335,7 @@ struct InboxListView: View {
             }
         )
         Button(String(localized: "Hide this pull request")) { hide(row) }
+            .disabled(!InboxIgnoreList.canHide(row))
         if model.hasMarks {
             Divider()
             // Bulk actions act on the ticked rows, not on the row that was right-clicked —

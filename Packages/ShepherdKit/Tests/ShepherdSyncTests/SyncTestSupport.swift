@@ -478,6 +478,10 @@ actor MarkRecordingStore: SyncStoring {
         try await wrapped.pullRequestIDs()
     }
 
+    func pullRequestIDsWithOutdatedDetail() async throws -> Set<String> {
+        try await wrapped.pullRequestIDsWithOutdatedDetail()
+    }
+
     func savePullRequestDetail(_ detail: PullRequestDetail) async throws {
         try await wrapped.savePullRequestDetail(detail)
     }
@@ -486,8 +490,12 @@ actor MarkRecordingStore: SyncStoring {
         try await wrapped.fetchDraft(prID: prID)
     }
 
-    func deleteDraft(prID: String) async throws {
-        try await wrapped.deleteDraft(prID: prID)
+    func deleteSentDraft(_ sent: ReviewDraft) async throws {
+        try await wrapped.deleteSentDraft(sent)
+    }
+
+    func makeOutboxItemsDue(where isDue: @escaping @Sendable (String) -> Bool) async throws {
+        try await wrapped.makeOutboxItemsDue(where: isDue)
     }
 
     func claimReadyOutboxItems(now: Date, limit: Int) async throws -> [OutboxItem] {

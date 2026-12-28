@@ -161,12 +161,15 @@ struct PhoneInboxScreen: View {
                 }
             }
             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                Button {
-                    hide(row)
-                } label: {
-                    Label(String(localized: "Hide"), systemImage: "eye.slash")
+                // Not for a review request, for the approval's reason: the list keeps that row.
+                if InboxIgnoreList.canHide(row) {
+                    Button {
+                        hide(row)
+                    } label: {
+                        Label(String(localized: "Hide"), systemImage: "eye.slash")
+                    }
+                    .tint(Theme.textMuted)
                 }
-                .tint(Theme.textMuted)
             }
             .contextMenu { rowMenu(for: row) }
         }
@@ -415,6 +418,7 @@ struct PhoneInboxScreen: View {
         } label: {
             Label(String(localized: "Hide this pull request"), systemImage: "eye.slash")
         }
+        .disabled(!InboxIgnoreList.canHide(row))
         // Last, so "Close pull request…" ends the menu, where iOS puts a destructive item.
         Divider()
         PullRequestMoreMenuItems(summary: row, actions: actions, onClose: { closeTarget = row })

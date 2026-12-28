@@ -95,11 +95,11 @@ struct PhoneSettingsView: View {
     ///
     /// A failed row was refused in a way retrying cannot fix by itself, so it never leaves on its
     /// own: Retry is the user saying the obstacle is gone, Discard that it never mattered. A parked
-    /// row gets Discard only — sending it anyway, or looking at the new commits first, is the
-    /// Mac's (ADR 0006's 2026-10-29 amendment). Both are on the row's ⋯ menu, its long press and
-    /// its swipes; Discard is never a full swipe, because what it throws away cannot be queued
-    /// again from here, and a parked review's asks first. The footer carries the explanation the
-    /// inbox's one-line strip leaves out.
+    /// review gets *Send anyway* in Retry's place, as on the Mac; a parked merge or branch update
+    /// Discard only (ADR 0006's 2026-10-29 and 2026-12-28 amendments). They are on the row's ⋯
+    /// menu, its long press and its swipes; Discard is never a full swipe, because what it throws
+    /// away cannot be queued again from here, and a parked review's asks first. The footer carries
+    /// the explanation the inbox's one-line strip leaves out.
     @ViewBuilder
     private var notSentSection: some View {
         if let session = environment.session, !session.unsentWrites.isEmpty {
@@ -108,12 +108,8 @@ struct PhoneSettingsView: View {
                     failedRow(item, session: session)
                     .padding(.vertical, 2)
                     .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                        if item.state == .failed {
-                            Button { retry(item, session: session) } label: {
-                                Label(String(localized: "Retry"), systemImage: "arrow.clockwise")
-                            }
+                        resendAction(item, session: session)
                             .tint(Theme.accent)
-                        }
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) { discard(item, session: session) } label: {
@@ -186,14 +182,25 @@ struct PhoneSettingsView: View {
         }
     }
 
-    /// Retry (a failed row only) and Discard, for a row's ⋯ menu and its long press.
+    /// The way to send a row after all: Retry for a failed one, *Send anyway* for a parked review.
     @ViewBuilder
-    private func failedRowActions(_ item: OutboxItem, session: SignedInSession) -> some View {
+    private func resendAction(_ item: OutboxItem, session: SignedInSession) -> some View {
         if item.state == .failed {
             Button { retry(item, session: session) } label: {
                 Label(String(localized: "Retry"), systemImage: "arrow.clockwise")
             }
+        } else if item.isParkedReview {
+            Button { Task { await session.sendParkedReviewAnyway(for: item.prID) } } label: {
+                Label(String(localized: "Send anyway"), systemImage: "paperplane")
+            }
+            .accessibilityHint(String(localized: "Send the review on the commit you wrote it on. GitHub keeps your inline comments there."))
         }
+    }
+
+    /// ``resendAction(_:session:)`` and Discard, for a row's ⋯ menu and its long press.
+    @ViewBuilder
+    private func failedRowActions(_ item: OutboxItem, session: SignedInSession) -> some View {
+        resendAction(item, session: session)
         Button(role: .destructive) { discard(item, session: session) } label: {
             Label(String(localized: "Discard"), systemImage: "trash")
         }

@@ -31,10 +31,12 @@ permissions:
 jobs:
   testflight:
     name: iPhone app → TestFlight
-    # A build testers receive comes from main or from a finished release, never from a branch.
+    # A build testers receive comes from main or from a finished release, never from a branch: a
+    # Release run counts when a tag started it (its only push trigger) or it was run on main.
     if: >-
       github.event_name == 'workflow_run'
       && github.event.workflow_run.conclusion == 'success'
+      && (github.event.workflow_run.event == 'push' || github.event.workflow_run.head_branch == 'main')
       || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, macOS]
     timeout-minutes: 60
@@ -109,7 +111,7 @@ jobs:
           set -euo pipefail
           export ASC_API_KEY_PATH="$RUNNER_TEMP/asc-key.p8"
           export PROVISIONING_PROFILE="$(cat "$RUNNER_TEMP/profile_name")"
-          export CODESIGN_IDENTITY="$(cat "$RUNNER_TEMP/signing_identity")"
+          export IOS_CODESIGN_IDENTITY="$(cat "$RUNNER_TEMP/signing_identity")"
           Scripts/testflight.sh
 
       - name: Remove the signing material

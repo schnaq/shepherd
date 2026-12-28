@@ -17643,6 +17643,36 @@
         }
       }
     },
+    "A review of %@ is already on its way.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ein Review von %@ ist bereits unterwegs."
+          }
+        }
+      }
+    },
+    "The review is being sent to GitHub right now.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das Review wird gerade an GitHub gesendet."
+          }
+        }
+      }
+    },
+    "The files shown for %@ may be from an older commit. Reload the pull request to review or merge it.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die angezeigten Dateien von %@ stammen möglicherweise von einem älteren Commit. Lade den Pull Request neu, um ihn zu reviewen oder zu mergen."
+          }
+        }
+      }
+    },
     "%@ (not found on this Mac)": {
       "localizations": {
         "de": {
@@ -21775,16 +21805,6 @@
         }
       }
     },
-    "Not sent: %@ has new commits since you wrote your review.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nicht gesendet: %@ hat neue Commits, seit du dein Review geschrieben hast."
-          }
-        }
-      }
-    },
     "Nothing matches this filter": {
       "localizations": {
         "de": {
@@ -22171,6 +22191,26 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "Submit review (%@)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review abschicken (%@)"
+          }
+        }
+      }
+    },
+    "%@ has a review summary you have not sent. Open the review to send or clear it.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ hat eine Review-Zusammenfassung, die du noch nicht gesendet hast. Öffne das Review, um sie zu senden oder zu löschen."
           }
         }
       }

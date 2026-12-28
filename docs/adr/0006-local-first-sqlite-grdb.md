@@ -179,3 +179,45 @@ Where the user meets them:
   or issue a notice is about, `DraftConflict.write` lets a parked merge say "Merge parked", and a
   write the drain gives up on (`SyncFailure.abandonedWrite`) posts "Not sent" behind the same toggle
   as a parked one. A merge series' own refused writes stay the series' to report.
+
+## Amendment (2026-12-28): what a flaky network and a suspended app left behind
+
+The iPhone companion (ADR 0044) runs the same store and outbox on the go, where a fetch or a drain
+is cut off as a matter of course. Reading them with that in mind found states the outbox allowed and
+should not have:
+
+- **The files know their head.** The sweep writes a new `headRefOid` on the row before the detail
+  fetch that brings its files, so a fetch that failed left the old diff under the new head, and no
+  later sweep repeated it. `pull_requests.detailHeadRefOid` (migration v13) is the head the stored
+  files were fetched for; a sweep fetches every open pull request where the two differ, `NULL`
+  included, except one GitHub refused for good at that very head. Until then a viewed tick waits in
+  the outbox, and the review screen refuses a review, a merge and an inline comment
+  (`ReviewActionBlocker.outdatedFiles`) and says why, because all three would be pinned to a head
+  whose diff nobody was shown.
+- **Discarding a review discards its row.** `discardReview(prID:)` deletes the draft and the pull
+  request's pending, parked and failed review rows in one transaction. A row already `sending` cannot
+  be taken back: nothing is deleted, and the user is told.
+- **A sent review takes only itself out of the draft.** The draft stays editable while its review
+  waits, so `deleteSentDraft(_:)` deletes the comments that were in the sent snapshot with the same
+  text, and the draft only when nothing is left.
+- **One review at a time, and the newest wins.** A review replaces one of the same pull request that
+  is still pending, so a verdict can be corrected until it leaves, and is refused while another is
+  being sent. The new row takes the replaced one's place in the queue, ahead of a merge queued behind
+  it, and the fact that it had been tried, so the replay check asks GitHub first. A bulk run leaves out what is already on its way, and the merge
+  too when the waiting review is not an approval of the same commit.
+  A new review, merge or branch update now replaces the *failed* row of its kind as well as the
+  parked one (`supersedeParked` is `supersedeUnsent` for it), so an old Retry cannot send it again.
+- **A lost connection is not waited out.** Coming back to the phone app, leaving it, and pulling to
+  refresh make the pending rows whose last failure was a transport error due at once, with their
+  attempts counted from one again so that tries without a connection use up no limit, and a drain
+  stops at the second such error, so the rest cost no time and no attempt. Rate limits and
+  server errors keep their `nextAttemptAt`: GitHub answered, and asked for the pause.
+- **A summary survives the app being ended.** It is saved into the draft when the submit sheet closes
+  and when the phone app leaves the screen. Text nobody has finished must not go out unseen, so an
+  approval from a list, or in bulk, is refused while the draft has a summary, and *Send anyway* sends
+  the summary the parked review had. A draft that is only a summary does not keep a merged or closed
+  pull request in the inbox.
+- **Send anyway on the phone.** This reverses the 2026-10-29 amendment's "the phone's Settings lists
+  parked rows … with Discard": for a review with inline comments, Discard alone meant writing it
+  again. The phone's Settings now offers *Send anyway* for a parked review, with the Mac's wording and,
+  like the Mac, without a question first; Discard still asks.

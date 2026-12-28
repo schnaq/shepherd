@@ -372,7 +372,7 @@ targets:
         PRODUCT_NAME: Shepherd
         PRODUCT_BUNDLE_IDENTIFIER: com.schnaq.shepherd.ios
         # The phone's own version line, independent of the Mac's; bumped by hand.
-        MARKETING_VERSION: "0.1.0"
+        MARKETING_VERSION: "0.2.0"
         CURRENT_PROJECT_VERSION: "1"
         TARGETED_DEVICE_FAMILY: "1"
         # Not offered on Apple Silicon Macs (the real Mac app is right there) or on visionOS.

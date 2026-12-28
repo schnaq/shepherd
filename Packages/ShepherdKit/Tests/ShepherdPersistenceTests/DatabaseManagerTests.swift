@@ -34,7 +34,7 @@ final class MigrationTests: XCTestCase {
         // edit to `createV1` — which would silently skip on existing installs — fails CI.
         XCTAssertEqual(
             DatabaseManager.migrator.migrations,
-            ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12"]
+            ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13"]
         )
     }
 
@@ -244,6 +244,20 @@ final class InboxStoreTests: XCTestCase {
         XCTAssertNotNil(detail, "its files must survive too, or the draft has nothing to anchor to")
         let survivingDraft = try await database.fetchDraft(prID: "PR_1")
         XCTAssertNotNil(survivingDraft)
+    }
+
+    func testASummaryAloneDoesNotKeepAMergedPullRequestInTheInbox() async throws {
+        let database = try DatabaseManager.inMemory()
+        let merged = PersistenceFixtures.summary(id: "PR_1", number: 1)
+        try await database.savePullRequestSummaries([merged])
+        try await database.saveDraftSummary("Looks fine, but", prID: "PR_1", headRefOid: "head")
+
+        try await database.savePullRequestSummaries([])
+
+        let remaining = try await database.fetchInbox()
+        XCTAssertTrue(remaining.isEmpty)
+        let kept = try await database.fetchDraft(prID: "PR_1")
+        XCTAssertEqual(kept?.summaryBody, "Looks fine, but", "back with the row, should it return")
     }
 
     func testPruningKeepsAPullRequestWithANonTerminalOutboxRow() async throws {
@@ -612,6 +626,7 @@ final class InboxStoreTests: XCTestCase {
             prID: detail.id,
             path: tokenStore,
             headRefOid: detail.summary.headRefOid,
+            blobSha: nil,
             isViewed: true
         )
 
@@ -624,8 +639,10 @@ final class InboxStoreTests: XCTestCase {
         let database = try makeDatabase()
         let before = detail(head: "head-1", blobs: [tokenStore: "blob-a", keychain: "blob-b"])
         try await database.savePullRequestDetail(before)
-        for path in [tokenStore, keychain] {
-            try await database.setFileViewed(prID: before.id, path: path, headRefOid: "head-1", isViewed: true)
+        for (path, blob) in [(tokenStore, "blob-a"), (keychain, "blob-b")] {
+            try await database.setFileViewed(
+                prID: before.id, path: path, headRefOid: "head-1", blobSha: blob, isViewed: true
+            )
         }
 
         try await database.savePullRequestDetail(
@@ -636,6 +653,34 @@ final class InboxStoreTests: XCTestCase {
         XCTAssertEqual(viewed, [tokenStore])
     }
 
+    func testNothingIsSaidAboutAHeadWhoseFilesAreNotStored() async throws {
+        let database = try makeDatabase()
+        let reviewed = detail(head: "head-1", blobs: [tokenStore: "blob-a"])
+        try await database.savePullRequestDetail(reviewed)
+        // The sweep has the pushed head; the fetch of its files failed.
+        var pushed = reviewed.summary
+        pushed.headRefOid = "head-2"
+        try await database.savePullRequestSummaries([pushed])
+        let outdated = try await database.pullRequestIDsWithOutdatedDetail()
+        XCTAssertEqual(outdated, [reviewed.id])
+
+        try await database.setFileViewed(
+            prID: reviewed.id, path: tokenStore, headRefOid: "head-1", blobSha: "blob-a", isViewed: true
+        )
+        // The old files do not become the baseline of a review of the new head (ADR 0028).
+        let captured = try await database.captureReviewSnapshot(
+            prID: reviewed.id, reviewedHeadOid: "head-2", reviewedAt: Date()
+        )
+        XCTAssertFalse(captured)
+
+        // The files arrive, with this one changed: the tick was about the old blob.
+        try await database.savePullRequestDetail(detail(head: "head-2", blobs: [tokenStore: "blob-b"]))
+        let viewed = try await database.viewedPaths(prID: reviewed.id)
+        XCTAssertFalse(viewed.contains(tokenStore))
+        let left = try await database.pullRequestIDsWithOutdatedDetail()
+        XCTAssertEqual(left, [])
+    }
+
     func testTheViewedQueryAgreesWithTheDetail() async throws {
         // GitHub's tick on one file, the reviewer's on the other, then a push that leaves the
         // second alone: the cheap read and the full one must say the same.
@@ -643,7 +688,7 @@ final class InboxStoreTests: XCTestCase {
         var before = detail(head: "head-1", blobs: [tokenStore: "blob-a", keychain: "blob-b"])
         before.viewedOnGitHub = [tokenStore]
         try await database.savePullRequestDetail(before)
-        try await database.setFileViewed(prID: before.id, path: keychain, headRefOid: "head-1", isViewed: true)
+        try await database.setFileViewed(prID: before.id, path: keychain, headRefOid: "head-1", blobSha: "blob-b", isViewed: true)
         // GitHub dismisses its own tick on the file the push changed.
         var after = detail(head: "head-2", blobs: [tokenStore: "blob-c", keychain: "blob-b"])
         after.viewedOnGitHub = []
@@ -663,7 +708,7 @@ final class InboxStoreTests: XCTestCase {
         let database = try makeDatabase()
         let before = detail(head: "head-1", blobs: [:])
         try await database.savePullRequestDetail(before)
-        try await database.setFileViewed(prID: before.id, path: tokenStore, headRefOid: "head-1", isViewed: true)
+        try await database.setFileViewed(prID: before.id, path: tokenStore, headRefOid: "head-1", blobSha: nil, isViewed: true)
 
         try await database.savePullRequestDetail(detail(head: "head-2", blobs: [:]))
 
@@ -709,6 +754,7 @@ final class InboxStoreTests: XCTestCase {
             prID: detail.id,
             path: tokenStore,
             headRefOid: detail.summary.headRefOid,
+            blobSha: nil,
             isViewed: true
         )
         var fetched = detail
@@ -730,12 +776,14 @@ final class InboxStoreTests: XCTestCase {
             prID: fetched.id,
             path: tokenStore,
             headRefOid: fetched.summary.headRefOid,
+            blobSha: nil,
             isViewed: true
         )
         try await database.setFileViewed(
             prID: fetched.id,
             path: tokenStore,
             headRefOid: fetched.summary.headRefOid,
+            blobSha: nil,
             isViewed: false
         )
         try await database.savePullRequestDetail(fetched)
@@ -752,7 +800,7 @@ final class InboxStoreTests: XCTestCase {
         var before = detail(head: "head-1", blobs: [tokenStore: "blob-a"])
         before.viewedOnGitHub = [tokenStore]
         try await database.savePullRequestDetail(before)
-        try await database.setFileViewed(prID: before.id, path: tokenStore, headRefOid: "head-1", isViewed: false)
+        try await database.setFileViewed(prID: before.id, path: tokenStore, headRefOid: "head-1", blobSha: "blob-a", isViewed: false)
 
         var after = detail(head: "head-2", blobs: [tokenStore: "blob-c"])
         after.viewedOnGitHub = [tokenStore]
@@ -771,11 +819,11 @@ final class InboxStoreTests: XCTestCase {
         try await database.savePullRequestDetail(detail)
         let head = detail.summary.headRefOid
         try await database.setFileViewed(
-            prID: detail.id, path: tokenStore, headRefOid: head, isViewed: false,
+            prID: detail.id, path: tokenStore, headRefOid: head, blobSha: nil, isViewed: false,
             decidedAt: Date(timeIntervalSince1970: 2)
         )
         try await database.setFileViewed(
-            prID: detail.id, path: tokenStore, headRefOid: head, isViewed: true,
+            prID: detail.id, path: tokenStore, headRefOid: head, blobSha: nil, isViewed: true,
             decidedAt: Date(timeIntervalSince1970: 1)
         )
 
