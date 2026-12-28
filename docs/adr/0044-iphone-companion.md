@@ -103,6 +103,11 @@ Composer `AppIcon.icon` (Any, Dark and Tinted renditions), the privacy manifest 
 required-reason API the shared code uses (UserDefaults, `CA92.1`). The one-time setup is in
 `docs/RELEASING.md`.
 
+*Amended 2026-12-28:* `.github/workflows/testflight.yml` runs the same script on the release
+runner, by hand or after every successful Mac release: the review logic is shared, so testers
+should get a fix when the Mac does, and TestFlight builds expire after 90 days. The script stays
+the one place that knows how to build; the version line stays the phone's own.
+
 ### Export compliance: NO, and checked
 
 `ITSAppUsesNonExemptEncryption` is `NO`. The app uses the system's encryption — HTTPS through

@@ -378,8 +378,8 @@ To bump: change `exactVersion`, run `xcodegen generate`, build, and update Spark
 ## Shepherd for iPhone (TestFlight)
 
 The iPhone companion (ADR 0044, target `ShepherdPhone`, bundle id `com.schnaq.shepherd.ios`) is
-released separately from the Mac app and by a different route: Apple distributes it, so there is
-no DMG, no notarization, no appcast and no tag. It has its own version — `MARKETING_VERSION` on the
+released by a different route than the Mac app: Apple distributes it, so there is no DMG, no
+notarization, no appcast and no tag of its own. It has its own version — `MARKETING_VERSION` on the
 `ShepherdPhone` target in `project.yml`, bumped by hand — and its build numbers are UTC timestamps
 (`yyDDDHHMM`), so they always go up without anyone keeping count. v1 goes to **internal testers
 only**: members of the App Store Connect team, with no Beta App Review.
@@ -406,7 +406,35 @@ only**: members of the App Store Connect team, with no Beta App Review.
    add the team members who should get builds, and switch on automatic distribution so each
    processed build reaches them without a click.
 
+4. **The workflow's secrets.** `.github/workflows/testflight.yml` signs with the team's Apple
+   Distribution certificate and an App Store profile, so its API key needs no Admin role. Like the
+   Mac's secrets they are edited in Infisical, never here:
+
+   | Secret | Value |
+   | --- | --- |
+   | `IOS_DIST_CERT_P12_BASE64` | base64 of the Apple Distribution `.p12`, certificate **and** key |
+   | `IOS_DIST_CERT_PASSWORD` | the password that `.p12` was exported with |
+   | `IOS_PROFILE_APP_BASE64` | base64 of the App Store profile "Shepherd iOS App Store" for `com.schnaq.shepherd.ios`, made with that certificate |
+   | `ASC_KEY_ID`, `ASC_ISSUER_ID` | the App Store Connect API key's Key ID and issuer UUID |
+   | `ASC_KEY_P8_BASE64` | base64 of its `AuthKey_XXXXXXXXXX.p8` |
+
+   Certificate and profile expire after a year. Renewing the certificate means making the profile
+   again; the workflow checks that the two belong together before it builds anything.
+
 ### Uploading a build
+
+**From GitHub** — Actions → TestFlight → *Run workflow* on `main`, in a browser or the GitHub app
+on a phone, or:
+
+```bash
+gh workflow run testflight.yml
+```
+
+A successful Mac release starts it as well, on the released commit, so testers never review with
+older rules than the Mac has. TestFlight builds expire after 90 days; a run without any change
+renews them.
+
+**From a Mac**:
 
 ```bash
 mise run testflight          # or: Scripts/testflight.sh
@@ -420,7 +448,7 @@ ASC_API_KEY_ID=XXXXXXXX ASC_API_ISSUER_ID=<issuer uuid> \
   Scripts/testflight.sh
 ```
 
-With a key that may make profiles but not cloud-managed certificates — the team key and the
+With a key that may make profiles but not cloud-managed certificates (what the workflow does) — the team key and the
 team's Apple Distribution certificate kept in Infisical under `/apple`, which made the first
 upload on 2026-10-20 — name an installed App Store profile instead. The certificate (`.p12`) has to
 be in a keychain on the search list, and the profile, "Shepherd iOS App Store" (`IOS_APP_STORE`,
@@ -462,6 +490,8 @@ fails, decide the export-compliance answer again before changing anything else.
 | A permission error about cloud-managed certificates | The API key has the Developer role. Step 1 needs Admin. |
 | `No suitable application records were found` | Step 2 has not been done, or the record has a different bundle id. |
 | `The bundle version must be higher than the previously uploaded version` | Two uploads in the same minute, or a hand-set `BUILD_NUMBER` lower than the last one. |
+| The workflow says the profile does not contain the certificate | The certificate was renewed and the profile was not. Make it again with the new certificate and update `IOS_PROFILE_APP_BASE64`. |
+| `No valid Apple Distribution identity` | The `.p12` lacks its key, has expired, or Apple issued it from an intermediate newer than those in `Scripts/certs/`; add that one from <https://www.apple.com/certificateauthority/>. |
 | `ITMS-90704` (missing icon) or `ITMS-91053` (missing API declaration) | `ShepherdPhone/Resources/AppIcon.icon` or `PrivacyInfo.xcprivacy` did not reach the bundle, or shared code started using another required-reason API (e.g. `systemUptime`); declare it in the manifest. |
 
 ---

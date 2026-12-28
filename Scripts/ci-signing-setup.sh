@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 #
-# Put the Developer ID identity into a keychain the release build can actually use,
-# on a self-hosted runner, and leave nothing behind (ADR 0010, docs/RELEASING.md).
+# Put a signing identity into a keychain the release build can actually use, on a self-hosted
+# runner, and leave nothing behind (ADR 0010, docs/RELEASING.md). Two workflows call it:
+# release.yml with the Developer ID identity, testflight.yml with the Apple Distribution one and
+# the App Store profile that goes with it (ADR 0044).
 #
 # ── Why this exists ───────────────────────────────────────────────────────────────────────────
 #
@@ -23,15 +25,23 @@
 # From the environment, which the workflow fills in from repository secrets (Infisical is the
 # source of truth and syncs them there):
 #
-#   MACOS_DEVID_CERT_P12_BASE64   base64 of the Developer ID Application .p12 (certificate *and*
-#                                 private key — export both together, see docs/RELEASING.md)
-#   MACOS_DEVID_CERT_PASSWORD     the password that .p12 was exported with
+#   SIGNING_CERT_P12_BASE64       base64 of the .p12 (certificate *and* private key — export both
+#                                 together, see docs/RELEASING.md)
+#   SIGNING_CERT_PASSWORD         the password that .p12 was exported with
+#   SIGNING_IDENTITY_KIND         "Developer ID Application" or "Apple Distribution"
+#   PROVISIONING_PROFILE_BASE64   optional: an App Store profile to install, checked to carry the
+#                                 certificate above
 #
 # ── What it writes ────────────────────────────────────────────────────────────────────────────
 #
 #   $RUNNER_TEMP/signing_identity        the certificate's SHA-1, for CODESIGN_IDENTITY
-#   $RUNNER_TEMP/signing_keychain        the keychain's path, for the cleanup step
 #   $RUNNER_TEMP/orig-default-keychain   what the default keychain was, so it can be restored
+#   $RUNNER_TEMP/profile_name            the installed profile's name, for PROVISIONING_PROFILE
+#   $RUNNER_TEMP/profile_paths           every copy it installed, one per line, for `cleanup`
+#
+# `ci-signing-setup.sh cleanup` undoes all of it. The runner is persistent, so both workflows call
+# it under `if: always()`: a cancelled or failed run is when a signing key left behind would matter
+# most.
 #
 # The SHA-1 rather than the identity's name on purpose, and for the reason `mise.toml`'s `qa`
 # task already records for the development certificate: a name is resolved against the whole
@@ -43,9 +53,26 @@
 set -euo pipefail
 
 : "${RUNNER_TEMP:?must run on a GitHub runner (RUNNER_TEMP is unset)}"
-: "${MACOS_DEVID_CERT_P12_BASE64:?missing — expected from Infisical}"
-: "${MACOS_DEVID_CERT_PASSWORD:?missing — expected from Infisical}"
-echo "::add-mask::$MACOS_DEVID_CERT_PASSWORD"
+
+if [ "${1:-}" = cleanup ]; then
+  cd "${RUNNER_TEMP:?}"
+  original="$(cat orig-default-keychain 2>/dev/null || true)"
+  security default-keychain -s "${original:-$HOME/Library/Keychains/login.keychain-db}" 2>/dev/null || true
+  security delete-keychain "$PWD/release-signing.keychain-db" 2>/dev/null || true
+  if [ -f profile_paths ]; then
+    while IFS= read -r copy; do rm -f "${copy:?}"; done < profile_paths
+  fi
+  rm -f signing_identity orig-default-keychain signing.p12 app.mobileprovision app-profile.plist \
+    profile_name profile_paths
+  exit 0
+fi
+
+: "${SIGNING_CERT_P12_BASE64:?missing — expected from Infisical}"
+: "${SIGNING_CERT_PASSWORD:?missing — expected from Infisical}"
+: "${SIGNING_IDENTITY_KIND:?missing — 'Developer ID Application' or 'Apple Distribution'}"
+echo "::add-mask::$SIGNING_CERT_PASSWORD"
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 keychain="$RUNNER_TEMP/release-signing.keychain-db"
 keychain_password="$(openssl rand -base64 24)"
@@ -78,11 +105,19 @@ previous="$(security list-keychains | tr -d '"' \
 security list-keychains -d user -s "$keychain" $previous /Library/Keychains/System.keychain
 security default-keychain -s "$keychain"
 
-p12="$RUNNER_TEMP/devid.p12"
-printf '%s' "$MACOS_DEVID_CERT_P12_BASE64" | base64 --decode > "$p12"
-security import "$p12" -k "$keychain" -P "$MACOS_DEVID_CERT_PASSWORD" \
+p12="$RUNNER_TEMP/signing.p12"
+printf '%s' "$SIGNING_CERT_P12_BASE64" | base64 --decode > "$p12"
+security import "$p12" -k "$keychain" -P "$SIGNING_CERT_PASSWORD" \
   -T /usr/bin/codesign -T /usr/bin/xcodebuild
 rm -f "$p12"
+
+# Apple's public WWDR intermediates, which an Apple Distribution certificate chains through. Xcode
+# puts them in a developer's login keychain, which a runner's service session does not have.
+# A new generation: https://www.apple.com/certificateauthority/.
+for cer in "$SCRIPT_DIR"/certs/*.cer; do
+  # `security` fails on one the .p12 brought along; a chain still broken fails the check below.
+  security import "$cer" -k "$keychain" >/dev/null 2>&1 || true
+done
 
 # Authorise the two tools to use the private key without asking. Naming them in `security
 # import -T` has not been enough since macOS 10.12; the partition list is the part that counts,
@@ -94,19 +129,57 @@ security set-key-partition-list -S apple-tool:,apple:,codesign: \
 # the chain check: a .p12 exported without its intermediate fails here, in a step that takes two
 # seconds and says what to do, rather than as `errSecInternalComponent` after the build.
 identity="$(security find-identity -v -p codesigning "$keychain" \
-  | awk '/Developer ID Application/ { print $2; exit }')"
+  | awk -v kind="\"$SIGNING_IDENTITY_KIND:" 'index($0, kind) { print $2; exit }')"
 if [ -z "$identity" ]; then
-  echo "::error::No valid Developer ID Application identity in the release keychain."
+  echo "::error::No valid $SIGNING_IDENTITY_KIND identity in the release keychain."
   echo "::error::The .p12 imported, but nothing in it is usable for signing. Either it carries"
   echo "::error::only the certificate or only the private key — Keychain Access exports just one"
   echo "::error::unless both are selected — or its chain to the Apple root cannot be built."
   echo "::error::Re-export with the certificate AND its key selected, then update"
-  echo "::error::MACOS_DEVID_CERT_P12_BASE64 in Infisical. See docs/RELEASING.md."
+  echo "::error::the .p12 secret in Infisical. See docs/RELEASING.md."
   echo "Identities in the keychain (listed even when invalid):"
   security find-identity -p codesigning "$keychain" || true
   exit 1
 fi
 
 printf '%s' "$identity" > "$RUNNER_TEMP/signing_identity"
-printf '%s' "$keychain" > "$RUNNER_TEMP/signing_keychain"
-echo "Signing ready: Developer ID identity $identity in $keychain"
+echo "Signing ready: $SIGNING_IDENTITY_KIND identity $identity in $keychain"
+
+[ -n "${PROVISIONING_PROFILE_BASE64:-}" ] || exit 0
+
+profile="$RUNNER_TEMP/app.mobileprovision"
+plist="$RUNNER_TEMP/app-profile.plist"
+printf '%s' "$PROVISIONING_PROFILE_BASE64" | base64 --decode > "$profile"
+security cms -D -i "$profile" > "$plist"
+uuid="$(plutil -extract UUID raw -o - "$plist")"
+name="$(plutil -extract Name raw -o - "$plist")"
+
+# A profile made for another certificate would only fail in `-exportArchive`, after the whole
+# archive and without naming the reason. The SHA-1 of the embedded DER is the identity's hash.
+matches=""
+count="$(plutil -extract DeveloperCertificates raw -o - "$plist")"
+for ((i = 0; i < count; i++)); do
+  sha="$(plutil -extract "DeveloperCertificates.$i" raw -o - "$plist" \
+    | base64 --decode | shasum -a 1 | cut -c1-40 | tr 'a-f' 'A-F')"
+  if [ "$sha" = "$identity" ]; then matches=1; fi
+done
+if [ -z "$matches" ]; then
+  echo "::error::The provisioning profile '$name' does not contain the certificate $identity."
+  echo "::error::Regenerate it with that certificate, then update the profile secret in Infisical."
+  exit 1
+fi
+
+# `~` for Xcode is the account's home directory, which is not always the runner's $HOME.
+real_home="$(eval echo "~$(id -un)")"
+: > "$RUNNER_TEMP/profile_paths"
+for home in "$HOME" "$real_home"; do
+  dir="$home/Library/Developer/Xcode/UserData/Provisioning Profiles"
+  # One already there belongs to the machine's owner (docs/RELEASING.md), so cleanup leaves it.
+  [ -f "$dir/$uuid.mobileprovision" ] && continue
+  mkdir -p "$dir"
+  cp "$profile" "$dir/$uuid.mobileprovision"
+  echo "$dir/$uuid.mobileprovision" >> "$RUNNER_TEMP/profile_paths"
+done
+rm -f "${profile:?}" "${plist:?}"
+printf '%s' "$name" > "$RUNNER_TEMP/profile_name"
+echo "Profile '$name' ($uuid) installed"
