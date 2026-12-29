@@ -11,7 +11,17 @@ extension OutboxAction {
     /// carries over and a new case is one edit.
     var localizedName: String {
         switch self {
-        case .submitReview: return String(localized: "Submit review")
+        case .submitReview(let draft):
+            // With its verdict: one pull request can have an approval and a request for changes
+            // on the list, and only one of them is the one to discard.
+            let verdict: String
+            switch draft.verdict {
+            case .approve: verdict = String(localized: "Approve")
+            case .requestChanges: verdict = String(localized: "Request changes")
+            case .comment: verdict = String(localized: "Comment")
+            case nil: return String(localized: "Submit review")
+            }
+            return String(localized: "Submit review (\(verdict))")
         case .replyToComment: return String(localized: "Reply")
         case .addReviewComment: return String(localized: "Comment on a line")
         case .resolveThread: return String(localized: "Resolve")
@@ -41,7 +51,33 @@ extension OutboxAction {
     }
 }
 
+extension OutboxAction {
+    /// The review this write submits, or `nil` for every other write.
+    var reviewDraft: ReviewDraft? {
+        guard case .submitReview(let draft) = self else { return nil }
+        return draft
+    }
+
+    /// The head commit a review or a merge is pinned to, or `nil` for every other write.
+    var pinnedHeadOid: String? {
+        switch self {
+        case .submitReview(let draft): draft.basedOnHeadOid
+        case .merge(_, let expectedHeadOid, _): expectedHeadOid
+        default: nil
+        }
+    }
+}
+
 extension OutboxItem {
+    /// Whether this row is a write of one kind (``ShepherdCore/OutboxAction/kind``) for a pull
+    /// request that is still pending or being sent, so that a second one would be sent as well.
+    func isOnItsWay(_ kind: String, for prID: String) -> Bool {
+        self.prID == prID && action.kind == kind && isOnItsWay
+    }
+
+    /// Whether this row is still pending or being sent.
+    var isOnItsWay: Bool { state == .pending || state == .sending }
+
     /// Whether this is a parked review: the one parked write *Send anyway* applies to, and the
     /// one whose *Discard* also deletes the user's draft, so it asks first (ADR 0006's 2026-10-29
     /// amendment).

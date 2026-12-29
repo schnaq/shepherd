@@ -183,7 +183,12 @@ struct ReviewScreen: View {
         .onChange(of: model.summary, initial: true) { _, summary in
             environment.selectedPullRequest = summary
         }
-        .sheet(isPresented: $model.isSubmitSheetPresented) {
+        .sheet(isPresented: $model.isSubmitSheetPresented, onDismiss: {
+            // Not while a pasted image is uploading: its placeholder means nothing once this
+            // screen's model is gone.
+            guard !PastedImage.containsPendingUpload(model.summaryText) else { return }
+            Task { await model.saveSummary() }
+        }) {
             SubmitReviewSheet(model: model, actions: actions)
         }
         // The sheet's warning — "checks are failing", "GitHub reports conflicts" — is built from
@@ -525,6 +530,7 @@ struct ReviewScreen: View {
             // The same rule the Merge button follows, so the key cannot open a sheet the button
             // would not.
             if let writeState, writeState.isMergeOnItsWay { return }
+            guard !model.refusesOutdatedFiles(actions) else { return }
             model.isMergeSheetPresented = true
         case .close:
             guard !model.hasEndedOnGitHub else { return }
@@ -556,8 +562,8 @@ struct ReviewScreen: View {
     /// pending inline comments go with it (``ShepherdCore/ReviewDraft/verdict(_:on:existing:body:at:)``
     /// keeps them) — the same one press the inbox panel's Approve is.
     private func approve() {
-        guard !model.hasEndedOnGitHub, let summary = model.summary else { return }
-        Task { await actions.submitReview(on: summary, verdict: .approve, body: model.summaryText) }
+        guard !model.hasEndedOnGitHub else { return }
+        Task { await model.submit(verdict: .approve, actions: actions) }
     }
 
     private func submit(_ verdict: ReviewVerdict) {
@@ -884,12 +890,12 @@ struct ReviewToolbar: ToolbarContent {
     }
 
     private var verdictDisabled: Bool {
-        model.summary?.verdictBlocker != nil || model.hasEndedOnGitHub || isSubmittingVerdict
+        model.verdictBlocker != nil || model.hasEndedOnGitHub || isSubmittingVerdict
     }
 
     private func verdictHelp(_ shortcut: String) -> String {
         guard let summary = model.summary else { return shortcut }
-        return PullRequestActions.help(for: summary.verdictBlocker, on: summary, otherwise: shortcut)
+        return PullRequestActions.help(for: model.verdictBlocker, on: summary, otherwise: shortcut)
     }
 
     /// The facts row: provenance, size, checks, and the outbox's state for this pull request.
@@ -909,7 +915,7 @@ struct ReviewToolbar: ToolbarContent {
     /// draft changes is whether it can be pressed, not how it looks: it used to go neutral whenever
     /// CI was not green, which made the button's *colour* one of the places a red suite was
     /// reported, and the checks summary to its left already says that in words. Disabled when
-    /// GitHub would refuse the merge (``PullRequestSummary/mergeBlocker``), when the pull request
+    /// the merge would be refused (``ReviewModel/mergeBlocker``), when the pull request
     /// has ended, and once a merge is queued or done. No chevron on the label — it opens a
     /// confirmation sheet, not a menu.
     ///
@@ -924,7 +930,7 @@ struct ReviewToolbar: ToolbarContent {
     private var mergeButton: some View {
         let isOnItsWay = write?.isMergeOnItsWay ?? false
         let isMerging = write == .merging
-        let isDisabled = model.summary?.mergeBlocker != nil || model.hasEndedOnGitHub
+        let isDisabled = model.mergeBlocker != nil || model.hasEndedOnGitHub
             || (isOnItsWay && !isMerging)
         return Button {
             guard !isOnItsWay else { return }
@@ -947,7 +953,7 @@ struct ReviewToolbar: ToolbarContent {
         let shortcut = String(localized: "Merge (m)")
         guard let summary = model.summary else { return shortcut }
         return PullRequestActions.help(
-            for: summary.mergeBlocker,
+            for: model.mergeBlocker,
             on: summary,
             otherwise: shortcut
         )

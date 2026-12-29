@@ -50,11 +50,11 @@ final class DraftStoreTests: XCTestCase {
         XCTAssertEqual(loaded?.comments.count, 1)
     }
 
-    func testDeletingADraftRemovesItsComments() async throws {
+    func testDiscardingAReviewRemovesItsComments() async throws {
         let database = try DatabaseManager.inMemory()
         let draft = PersistenceFixtures.draft()
         try await database.saveDraft(draft)
-        try await database.deleteDraft(prID: draft.prID)
+        _ = try await database.discardReview(prID: draft.prID)
 
         let loaded = try await database.fetchDraft(prID: draft.prID)
         XCTAssertNil(loaded)
@@ -91,6 +91,63 @@ final class DraftStoreTests: XCTestCase {
         let loaded = try await database.fetchDraft(prID: draft.prID)
         XCTAssertEqual(loaded?.comments.count, 1)
         XCTAssertEqual(loaded?.comments.first?.localID, draft.comments[1].localID)
+    }
+
+
+    func testASentDraftKeepsACommentEditedSinceAndGoesWhenNothingIsLeft() async throws {
+        let database = try DatabaseManager.inMemory()
+        let sent = PersistenceFixtures.draft()
+        var edited = sent
+        edited.comments[1].body = "Rewritten since."
+        try await database.saveDraft(edited)
+
+        try await database.deleteSentDraft(sent)
+        let left = try await database.fetchDraft(prID: sent.prID)
+        XCTAssertEqual(left?.comments.map(\.body), ["Rewritten since."])
+
+        try await database.saveDraft(sent)
+        try await database.deleteSentDraft(sent)
+        let gone = try await database.fetchDraft(prID: sent.prID)
+        XCTAssertNil(gone)
+    }
+
+    func testSavingASummaryNeverCreatesAnEmptyDraftAndKeepsTheComments() async throws {
+        let database = try DatabaseManager.inMemory()
+        try await database.saveDraftSummary(" \n", prID: "PR_9", headRefOid: "head9")
+        let none = try await database.fetchDraft(prID: "PR_9")
+        XCTAssertNil(none)
+
+        try await database.saveDraftSummary("Half a thought", prID: "PR_9", headRefOid: "head9")
+        let created = try await database.fetchDraft(prID: "PR_9")
+        XCTAssertEqual(created?.summaryBody, "Half a thought")
+        XCTAssertEqual(created?.basedOnHeadOid, "head9")
+
+        try await database.saveDraftSummary("", prID: "PR_9", headRefOid: "head9")
+        let cleared = try await database.fetchDraft(prID: "PR_9")
+        XCTAssertNil(cleared, "an emptied draft goes")
+
+        let draft = PersistenceFixtures.draft()
+        try await database.saveDraft(draft)
+        try await database.saveDraftSummary("New", prID: draft.prID, headRefOid: "other")
+        let updated = try await database.fetchDraft(prID: draft.prID)
+        XCTAssertEqual(updated?.summaryBody, "New")
+        XCTAssertEqual(updated?.comments, draft.comments)
+        XCTAssertEqual(updated?.basedOnHeadOid, draft.basedOnHeadOid)
+    }
+
+    func testTheFirstCommentAnchorsASummaryOnlyDraftToItsOwnHead() async throws {
+        let database = try DatabaseManager.inMemory()
+        try await database.saveDraftSummary("Half a thought", prID: "PR_9", headRefOid: "old")
+        let comment = DraftComment(path: "A.swift", line: 7, side: .right, body: "Typo.")
+        try await database.upsertDraftComment(comment, prID: "PR_9", headRefOid: "new")
+        let anchored = try await database.fetchDraft(prID: "PR_9")
+        XCTAssertEqual(anchored?.basedOnHeadOid, "new")
+
+        // Editing it on a later head must not move it there.
+        try await database.upsertDraftComment(comment, prID: "PR_9", headRefOid: "newer")
+        let edited = try await database.fetchDraft(prID: "PR_9")
+        XCTAssertEqual(edited?.basedOnHeadOid, "new")
+        XCTAssertEqual(edited?.comments.count, 1)
     }
 
     func testPullRequestsWithDraftsAreListed() async throws {
@@ -552,6 +609,21 @@ final class OutboxStoreTests: XCTestCase {
             [claimed.id, other.id, newest.id],
             "the claimed row is the drain's, the other file's row is not this press's"
         )
+    }
+
+    func testReplacingATriedRowKeepsItsPlaceAndThatItWasTried() async throws {
+        let database = try DatabaseManager.inMemory()
+        var tried = item()
+        tried.attemptCount = 3
+        try await database.enqueue(tried)
+        var newest = item()
+        newest.createdAt = tried.createdAt.addingTimeInterval(900)
+        try await database.enqueue(newest, replacingPending: { _ in true })
+
+        let rows = try await database.allOutboxItems()
+        XCTAssertEqual(rows.map(\.id), [newest.id])
+        XCTAssertEqual(rows.first?.attemptCount, 1, "the next claim makes it two, so GitHub is asked first")
+        XCTAssertEqual(rows.first?.createdAt, tried.createdAt)
     }
 
     func testDequeueRespectsTheLimitAndOrdersOldestFirst() async throws {

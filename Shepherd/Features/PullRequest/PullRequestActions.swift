@@ -99,8 +99,10 @@ struct PullRequestActions {
     /// - Parameters:
     ///   - summary: The pull request.
     ///   - verdict: Approve, request changes, or comment.
-    ///   - body: The review summary text.
-    /// - Returns: `false` when GitHub would have refused the verdict and nothing was written,
+    ///   - body: The review summary text, or `nil` from a caller that shows none, which is refused
+    ///     when the saved draft has one.
+    /// - Returns: `false` when GitHub would have refused the verdict, another review of this pull
+    ///   request is being sent, or a saved summary was not shown, and nothing was written,
     ///   `true` in every case where the review reached the local database. Callers that hold the
     ///   text the user typed — ``ReviewModel/submit(verdict:actions:)`` and the sheet above it —
     ///   must keep it on `false`: a refusal happens *before* ``ReviewDraft`` is saved, so this is
@@ -111,7 +113,7 @@ struct PullRequestActions {
     func submitReview(
         on summary: PullRequestSummary,
         verdict: ReviewVerdict,
-        body: String = ""
+        body: String? = nil
     ) async -> Bool {
         await activity.run(summary.id, .review) {
             // The one place every verdict passes through, so it is the one place that has to know
@@ -122,8 +124,21 @@ struct PullRequestActions {
                 )
                 return false
             }
+            // One review per pull request at a time. One that still waits is replaced below, so a
+            // verdict can be corrected until it leaves; beside one being sent, a second one would
+            // be posted as well.
+            if await session.isSendingReview(for: summary.id) {
+                toasts.info(String(localized: "A review of \(summary.slug) is already on its way."))
+                return false
+            }
             do {
                 let existing = try await session.database.fetchDraft(prID: summary.id)
+                // A verdict from a list shows no text, and a half-written summary is saved as soon
+                // as the submit sheet closes: posting that unseen is not this button's to do.
+                if body == nil, let existing, existing.hasSummary {
+                    toasts.info(String(localized: "\(summary.slug) has a review summary you have not sent. Open the review to send or clear it."))
+                    return false
+                }
                 let draft = ReviewDraft.verdict(
                     verdict,
                     on: summary,
@@ -133,8 +148,7 @@ struct PullRequestActions {
                 // GitHub answers 422 to `REQUEST_CHANGES` without a summary. Refused here, where
                 // every verdict passes, rather than only by the buttons that know to open the
                 // composer — a caller that forgot once queued a review that could only fail.
-                if verdict == .requestChanges,
-                   draft.summaryBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if verdict == .requestChanges, !draft.hasSummary {
                     toasts.show(Toast(
                         message: String(localized: "Requesting changes needs a summary. Write one in the submit sheet."),
                         kind: .warning
@@ -142,7 +156,11 @@ struct PullRequestActions {
                     return false
                 }
                 try await session.database.saveDraft(draft)
-                let outcome = try await enqueue(.submitReview(draft), on: summary)
+                let outcome = try await enqueue(
+                    .submitReview(draft),
+                    on: summary,
+                    replacingPending: { $0.reviewDraft != nil }
+                )
                 announce(outcome, of: .review(verdict), on: summary)
                 onDidQueueVerdict?(summary.id)
                 // Beside that seam and for its reason: the review has reached the outbox, which
@@ -624,17 +642,22 @@ struct PullRequestActions {
         // duplicate: the plan is one gesture over *n* rows, and two runs of it are 2n rows.
         await activity.run("bulk", .bulk) {
             var outcome = BulkTriageOutcome(skipped: plan.skipped.count)
-            guard plan.isActionable else {
+            let planned = plan.writes(
+                mergeMethod: method.rawValue,
+                existingDrafts: await existingDrafts(for: plan)
+            )
+            let writes = Self.sendable(
+                planned,
+                outbox: (try? await session.database.allOutboxItems()) ?? [],
+                merged: session.mergedPullRequestIDs
+            )
+            outcome.skipped += Set(planned.map(\.item.prID)).subtracting(writes.map(\.item.prID)).count
+            guard !writes.isEmpty else {
                 toasts.info(
                     String(localized: "Nothing to queue — every selected pull request was skipped.")
                 )
                 return outcome
             }
-
-            let writes = plan.writes(
-                mergeMethod: method.rawValue,
-                existingDrafts: await existingDrafts(for: plan)
-            )
             do {
                 // Every draft and every row in one transaction, each draft still written before
                 // the row that carries it. A local write failure is a broken database rather than
@@ -659,7 +682,7 @@ struct PullRequestActions {
                 )
             )
             if plan.action.includesMerge {
-                for _ in 0..<outcome.queuedPullRequests {
+                for write in writes where write.item.action.kind == "merge" {
                     telemetry?.record(
                         .pullRequestMerged(method: Self.telemetryMethod(method), source: .bulk)
                     )
@@ -667,6 +690,39 @@ struct PullRequestActions {
             }
             return outcome
         } ?? BulkTriageOutcome()
+    }
+
+    /// The planned writes without the reviews and merges already pending, being sent, or — a merge —
+    /// confirmed: the single-row path's refusals, for a batch.
+    ///
+    /// A pull request whose saved review summary nobody was shown is left out whole, and so is one
+    /// with a review on its way that is not an approval of the same commit: its merge was meant to
+    /// follow this run's approval.
+    /// - Parameters:
+    ///   - writes: What the plan would queue.
+    ///   - outbox: Every row in the outbox.
+    ///   - merged: ``SignedInSession/mergedPullRequestIDs``.
+    static func sendable(
+        _ writes: [BulkTriageWrite],
+        outbox: [OutboxItem],
+        merged: Set<String>
+    ) -> [BulkTriageWrite] {
+        let heldBack = Set(
+            writes.filter { $0.item.action.reviewDraft?.hasSummary == true }.map(\.item.prID)
+                + outbox.filter { row in
+                    guard row.isOnItsWay, let review = row.action.reviewDraft else { return false }
+                    return review.verdict != .approve || writes.contains {
+                        $0.item.prID == row.prID && $0.item.action.pinnedHeadOid != review.basedOnHeadOid
+                    }
+                }.map(\.prID)
+        )
+        return writes.filter { write in
+            let kind = write.item.action.kind
+            let prID = write.item.prID
+            if heldBack.contains(prID) { return false }
+            if kind == "merge", merged.contains(prID) { return false }
+            return !outbox.contains { $0.isOnItsWay(kind, for: prID) }
+        }
     }
 
     /// The drafts already on disk for the plan's eligible pull requests.
@@ -782,19 +838,27 @@ struct PullRequestActions {
     /// the guard — each press stores its own decision with the moment it was made, so presses
     /// land in order, and the row sends whatever decision is stored when it goes out.
     /// - Parameters:
-    ///   - path: The file path.
+    ///   - file: The file, as it was shown.
+    ///   - headRefOid: The head commit the shown files belong to, which is not always the
+    ///     summary's (``ShepherdCore/PullRequestDetail/filesHeadRefOid``).
     ///   - summary: The pull request.
     ///   - isViewed: The new state.
     /// - Returns: Whether the decision was stored — `false` when the write failed (toasted here).
     ///   The caller takes its optimistic tick back on `false`.
     @discardableResult
-    func setFileViewed(path: String, on summary: PullRequestSummary, isViewed: Bool) async -> Bool {
+    func setFileViewed(
+        _ file: ChangedFile,
+        headRefOid: String,
+        on summary: PullRequestSummary,
+        isViewed: Bool
+    ) async -> Bool {
         do {
             // `decidedAt` defaults to now, taken here on the main actor in press order.
             try await session.database.setFileViewed(
                 prID: summary.id,
-                path: path,
-                headRefOid: summary.headRefOid,
+                path: file.path,
+                headRefOid: headRefOid,
+                blobSha: file.blobSha,
                 isViewed: isViewed
             )
         } catch {
@@ -802,7 +866,7 @@ struct PullRequestActions {
             return false
         }
         do {
-            try await Self.writeFileViewed(path: path, viewed: isViewed, on: summary, in: session.database)
+            try await Self.writeFileViewed(path: file.path, viewed: isViewed, on: summary, in: session.database)
             let session = self.session
             Task { await session.drainOutbox() }
         } catch {
@@ -896,7 +960,7 @@ struct PullRequestActions {
     ///   - blocker: What GitHub would refuse.
     ///   - slug: The pull request, as `owner/repo#123`.
     /// - Returns: One sentence naming the pull request and the way out of it.
-    static func blockerMessage(_ blocker: ReviewActionBlocker, slug: String) -> String {
+    nonisolated static func blockerMessage(_ blocker: ReviewActionBlocker, slug: String) -> String {
         switch blocker {
         case .draft:
             return String(
@@ -907,6 +971,11 @@ struct PullRequestActions {
         case .ownPullRequest:
             return String(
                 localized: "GitHub does not accept an approve or request changes on your own pull request (\(slug))."
+            )
+        case .outdatedFiles:
+            // "May be": the head they were fetched for can also simply be unknown.
+            return String(
+                localized: "The files shown for \(slug) may be from an older commit. Reload the pull request to review or merge it."
             )
         }
     }
@@ -1179,9 +1248,10 @@ struct PullRequestActions {
     ///   nothing was queued at all.
     private func enqueue(
         _ action: OutboxAction,
-        on summary: PullRequestSummary
+        on summary: PullRequestSummary,
+        replacingPending replaces: @escaping @Sendable (OutboxAction) -> Bool = { _ in false }
     ) async throws -> OutboxWriteOutcome {
-        let item = try await Self.write(action, on: summary, in: session.database)
+        let item = try await Self.write(action, on: summary, in: session.database, replacingPending: replaces)
         return await drainAndReadBack(item)
     }
 

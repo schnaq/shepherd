@@ -76,4 +76,21 @@ final class ReviewActionBlockerTests: XCTestCase {
         XCTAssertEqual(pullRequest.mergeBlocker, .draft)
         XCTAssertEqual(pullRequest.verdictBlocker, .ownPullRequest)
     }
+
+    // MARK: - Files of another head
+
+    func testFilesOfAnotherHeadBlockBothAndWinOverTheRest() {
+        let mine = Fixtures.summary(id: "PR_mine", isDraft: true, relations: [.author])
+        let files = [ChangedFile(path: "A.swift", status: .modified, additions: 1, deletions: 0)]
+        let stale = PullRequestDetail(summary: mine, files: files, filesHeadRefOid: "older")
+
+        XCTAssertEqual(stale.verdictBlocker, .outdatedFiles)
+        XCTAssertEqual(stale.mergeBlocker, .outdatedFiles)
+
+        let fresh = PullRequestDetail(summary: mine, files: files)
+        XCTAssertEqual(fresh.verdictBlocker, .ownPullRequest)
+        XCTAssertEqual(fresh.mergeBlocker, .draft)
+        // No files, nothing shown: a pull request whose detail never arrived is not a stale diff.
+        XCTAssertFalse(PullRequestDetail(summary: mine, filesHeadRefOid: "").showsFilesOfAnotherHead)
+    }
 }

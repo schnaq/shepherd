@@ -203,12 +203,24 @@ final class PhoneEnvironment: AccountSigningIn, SyncEventPresenting {
     @discardableResult
     func syncNow() async -> Bool {
         guard let session else { return false }
+        await session.makeTransportFailuresDue()
         do {
             try await session.syncNow(awaitingInFlight: true)
             return true
         } catch {
             toasts.failure(error, context: String(localized: "Sync failed"))
             return false
+        }
+    }
+
+    /// Sends what the outbox holds now, without waiting out the backoff of a write that only failed
+    /// for want of a connection: coming back to the app, or pulling a pull request to refresh,
+    /// is the user saying the connection may be back. Not in the demo mode, which has none.
+    func sendWaitingWrites() {
+        guard runsSyncLoop, let session else { return }
+        runTracked {
+            await session.makeTransportFailuresDue()
+            await session.drainOutbox()
         }
     }
 
@@ -292,18 +304,22 @@ final class PhoneEnvironment: AccountSigningIn, SyncEventPresenting {
         confirmMerge(event)
         rereadAfterConversationWrite(event)
         followBranchUpdate(event)
-        // The Mac raises a parked review as an alert through its `DraftConflictQueue`, which is
+        // The Mac raises a parked write as an alert through its `DraftConflictQueue`, which is
         // not shared. The phone says it once, as a warning; the pull request's own screen shows
         // the parked row from then on.
         if case .draftConflict(let conflict) = event {
             // Built first, as in `confirmMerge`: a number interpolated straight into the key would
             // be formatted with a thousands separator.
             let slug = "\(conflict.repo.fullName)#\(conflict.number)"
-            toasts.show(Toast(
-                message: String(localized: "Not sent: \(slug) has new commits since you wrote your review."),
-                kind: .warning,
-                duration: 8
-            ))
+            let write: PullRequestActions.WriteKind = switch conflict.write {
+            // The verdict is not in the event, and the sentence does not name one.
+            case .review: .review(.comment)
+            case .merge: .merge
+            case .updateBranch: .updateBranch
+            }
+            if let toast = PullRequestActions.announcement(for: .parked(reason: nil), of: write, slug: slug) {
+                toasts.show(toast)
+            }
         }
     }
 
@@ -412,8 +428,8 @@ final class PhoneEnvironment: AccountSigningIn, SyncEventPresenting {
 
     /// The phone's whole background policy (ADR 0044): sweep while open, drain on the way out.
     ///
-    /// - `.active`: a loop that was stopped on the way out is started again, and its first lap
-    ///   sweeps at once (`SyncEngine.runSweepLoop`) — so the start waits until the last sweep is
+    /// - `.active`: the outbox is sent (``sendWaitingWrites()``), and a loop that was stopped on
+    ///   the way out is started again. Its first lap sweeps at once (`SyncEngine.runSweepLoop`) — so the start waits until the last sweep is
     ///   ``staleAfter`` old, or a few seconds in another app would cost a full sweep. Until then
     ///   ``isStoppedForBackground`` stays set, so leaving again cancels the wait and nothing has
     ///   to be undone. A loop that never stopped — a glance at another app shorter than the
@@ -442,6 +458,7 @@ final class PhoneEnvironment: AccountSigningIn, SyncEventPresenting {
             scenePhaseGeneration += 1
             // In the foreground the window buys nothing; a drain still running carries on.
             endBackgroundTask()
+            sendWaitingWrites()
             if isStoppedForBackground {
                 let wait = session.lastSyncedAt.map { Self.staleAfter - Date().timeIntervalSince($0) } ?? 0
                 restartTask?.cancel()
@@ -470,6 +487,8 @@ final class PhoneEnvironment: AccountSigningIn, SyncEventPresenting {
                 }
             }
             backgroundWork = Task { [weak self] in
+                // The last chance to send for a while: a lost connection's backoff is not waited out.
+                await session.makeTransportFailuresDue()
                 await session.drainOutbox(awaitingInFlight: true)
                 // Back in the foreground already, or out of time: leave the loop running. A
                 // newer phase owns the window by now, so this one must not end it.

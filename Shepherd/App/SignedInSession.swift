@@ -346,6 +346,13 @@ final class SignedInSession {
         await syncEngine.drainOutbox(awaitingInFlight: awaitingInFlight)
     }
 
+    /// Makes the writes that failed for want of a connection due at once, for the drain that
+    /// follows. The iPhone's: it is opened, closed and pulled to refresh exactly when the network
+    /// is back or the app is about to be suspended (ADR 0006's 2026-12-28 amendment).
+    func makeTransportFailuresDue() async {
+        await syncEngine.makeTransportFailuresDue()
+    }
+
     /// Pull requests whose merge GitHub confirmed during this session.
     ///
     /// What the *Merged* chip reads (``RowWriteState/merged``) and what stops a second merge from
@@ -362,12 +369,15 @@ final class SignedInSession {
     /// which case another one would only fail on GitHub and sit in the outbox as *Not sent*.
     func hasMergeOnItsWay(for id: String) async -> Bool {
         if mergedPullRequestIDs.contains(id) { return true }
-        let items = (try? await database.allOutboxItems()) ?? []
-        return items.contains { item in
-            guard item.prID == id, item.state == .pending || item.state == .sending else { return false }
-            if case .merge = item.action { return true }
-            return false
-        }
+        let items = (try? await database.outboxItems(prID: id)) ?? []
+        return items.contains { $0.isOnItsWay("merge", for: id) }
+    }
+
+    /// Whether a review of this pull request is being sent at this moment — too late to replace
+    /// it, so another one would be posted as well.
+    func isSendingReview(for id: String) async -> Bool {
+        let items = (try? await database.outboxItems(prID: id)) ?? []
+        return items.contains { $0.state == .sending && $0.action.reviewDraft != nil }
     }
 
     /// Sends the failed writes of one pull request or issue again, from wherever the reviewer is

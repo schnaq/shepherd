@@ -67,6 +67,7 @@ public final class DatabaseManager: Sendable {
         migrator.registerMigration("v10", migrate: DatabaseSchema.addV10)
         migrator.registerMigration("v11", migrate: DatabaseSchema.addV11)
         migrator.registerMigration("v12", migrate: DatabaseSchema.addV12)
+        migrator.registerMigration("v13", migrate: DatabaseSchema.addV13)
         return migrator
     }
 
@@ -737,5 +738,14 @@ enum DatabaseSchema {
         try db.execute(sql: "ALTER TABLE changed_files ADD COLUMN viewedOnGitHub INTEGER NOT NULL DEFAULT 0")
         try db.execute(sql: "ALTER TABLE viewed_files ADD COLUMN blobSha TEXT")
         try db.execute(sql: "ALTER TABLE viewed_files ADD COLUMN viewed INTEGER NOT NULL DEFAULT 1")
+    }
+
+    /// v13 (ADR 0006, 2026-12-28 amendment): the head the stored files were fetched for.
+    ///
+    /// A sweep writes a new `headRefOid` on the row before the detail fetch that brings its files,
+    /// and that fetch can fail or be cut off. `NULL` for the rows stored before: unknown, so the
+    /// next sweep fetches them again.
+    static func addV13(_ db: Database) throws {
+        try db.execute(sql: "ALTER TABLE pull_requests ADD COLUMN detailHeadRefOid TEXT")
     }
 }

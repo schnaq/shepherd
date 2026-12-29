@@ -164,6 +164,7 @@ final class ParkedOutboxTests: XCTestCase {
         try await park(parked, in: database)
         let added = DraftComment(path: "README.md", line: 3, side: .right, body: "Added while parked")
         try await database.upsertDraftComment(added, prID: draft.prID, headRefOid: "def456")
+        try await database.saveDraftSummary("Half a sen", prID: draft.prID, headRefOid: "def456")
 
         try await database.sendConflictedReviewAnyway(id: parked.id)
 
@@ -172,6 +173,7 @@ final class ParkedOutboxTests: XCTestCase {
             return XCTFail("still a review")
         }
         XCTAssertTrue(sent.comments.contains { $0.localID == added.localID })
+        XCTAssertEqual(sent.summaryBody, draft.summaryBody, "unfinished text does not go out unseen")
         XCTAssertEqual(sent.basedOnHeadOid, draft.basedOnHeadOid)
         XCTAssertEqual(sent.sendsAgainstReviewedCommit, true)
     }
@@ -209,5 +211,47 @@ final class ParkedOutboxTests: XCTestCase {
         XCTAssertEqual(ids, [openMerge.id, goneReview.id])
         let remaining = try await database.pullRequestIDs()
         XCTAssertEqual(remaining, ["PR_2"], "nothing pins the merged pull request any more")
+    }
+
+    // MARK: - Discarding a review, and replacing a failed write
+
+    func testDiscardingAReviewTakesItsQueuedRowsUnlessOneIsBeingSent() async throws {
+        let database = try DatabaseManager.inMemory()
+        let draft = PersistenceFixtures.draft(prID: "PR_1")
+        try await database.saveDraft(draft)
+        let review = row(.submitReview(draft))
+        let queuedMerge = row(merge())
+        try await database.enqueue(review)
+        try await database.enqueue(queuedMerge)
+
+        _ = try await database.claimReadyOutboxItems()
+        let whileSending = try await database.discardReview(prID: "PR_1")
+        XCTAssertFalse(whileSending)
+        let kept = try await database.fetchDraft(prID: "PR_1")
+        XCTAssertNotNil(kept, "nothing is deleted when the review can no longer be taken back")
+
+        try await database.releaseOutboxItems(ids: [review.id, queuedMerge.id])
+        let discarded = try await database.discardReview(prID: "PR_1")
+        XCTAssertTrue(discarded)
+        let gone = try await database.fetchDraft(prID: "PR_1")
+        XCTAssertNil(gone)
+        let ids = try await database.allOutboxItems().map(\.id)
+        XCTAssertEqual(ids, [queuedMerge.id])
+    }
+
+    func testANewWriteReplacesAFailedOneOfItsKindOnly() async throws {
+        let database = try DatabaseManager.inMemory()
+        let failedReview = row(.submitReview(PersistenceFixtures.draft(prID: "PR_1")))
+        let failedMerge = row(merge())
+        for item in [failedReview, failedMerge] {
+            try await database.enqueue(item)
+            try await database.markOutboxItemFailed(id: item.id, error: "x", retriable: false)
+        }
+
+        let newMerge = row(merge(head: "new"))
+        try await database.enqueue(newMerge)
+
+        let ids = Set(try await database.allOutboxItems().map(\.id))
+        XCTAssertEqual(ids, [failedReview.id, newMerge.id])
     }
 }

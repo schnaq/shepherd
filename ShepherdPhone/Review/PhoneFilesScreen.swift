@@ -56,6 +56,7 @@ struct PhoneFilesScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(item: $openedPath) { path in
             PhoneDiffView(model: model, path: path, revealing: openedLine)
+                .toastHost()
         }
         .sensoryFeedback(.selection, trigger: viewedToggles)
     }

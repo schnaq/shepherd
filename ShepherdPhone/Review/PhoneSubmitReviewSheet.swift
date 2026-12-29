@@ -67,7 +67,7 @@ struct PhoneSubmitReviewSheet: View {
                     // Accent, not green: green is Merge's (ADR 0040's 2026-09-23 amendment).
                     .buttonStyle(.glassProminent)
                     .tint(Theme.accent)
-                    .disabled(needsSummary || model.hasEndedOnGitHub || model.summary == nil)
+                    .disabled(needsSummary || model.hasEndedOnGitHub || model.showsOutdatedFiles || model.summary == nil)
                 }
             }
             .confirmationDialog(

@@ -11,8 +11,10 @@ struct PhoneRootView: View {
             switch environment.phase {
             case .launching:
                 ProgressView()
+                    .toastHost()
             case .signedOut:
                 PhoneSignInView()
+                    .toastHost()
             case .signedIn(let session):
                 PhoneSignedInView(session: session, settings: environment.settings)
                     // The Mac's screenshots in posts ask `AppEnvironment` for this; the phone
@@ -28,7 +30,6 @@ struct PhoneRootView: View {
         // The app's accent for every system control, sheets included — once here rather than
         // per button, so nothing falls back to the system blue.
         .tint(Theme.accent)
-        .toastHost()
         .sensoryFeedback(.success, trigger: environment.signInCount)
     }
 }
@@ -53,11 +54,13 @@ private struct PhoneSignedInView: View {
         @Bindable var router = environment.router
         NavigationStack(path: $router.path) {
             PhoneInboxScreen(model: inbox, onOpenSettings: { environment.isSettingsPresented = true })
+                .toastHost()
                 .navigationDestination(for: PhoneRoute.self) { route in
                     switch route {
                     case .pullRequest(let id):
                         if let model = router.reviewModel(for: id) {
                             PhonePullRequestScreen(model: model)
+                                .toastHost()
                         } else {
                             ContentUnavailableView(
                                 String(localized: "Pull request not available"),
@@ -80,7 +83,11 @@ private struct PhoneSignedInView: View {
 extension View {
     /// The app's toast stack on this view's bottom edge (ADR 0044).
     ///
-    /// On the root and again on every sheet: a sheet covers the root's bottom edge at every
+    /// On every screen of the navigation stack rather than around the stack: only inside it does
+    /// the bottom edge end above the screen's own bar, and a toast over the bar covered Approve
+    /// and Merge, or the search field, for as long as it stayed.
+    ///
+    /// And again on every sheet: a sheet covers the screen's bottom edge at every
     /// detent, and the writes a sheet sends report their refusals only as toasts
     /// (``PullRequestActions``), so a failed post would otherwise land behind the sheet that sent
     /// it. A stacked sheet hides the one under it the same way, so only the top one shows.

@@ -140,37 +140,38 @@ struct PhoneInboxRow: View {
 
     /// The chip line.
     ///
-    /// On one line while it fits, dropping the chips a reviewer needs least first — rounds, then
-    /// the stack, then the draft tag — because a chip line that wraps on a phone pushes the next
-    /// pull request off the screen. At the accessibility sizes nothing fits on one line anyway, so
-    /// the chips stack instead of being dropped: a larger text size must not mean less information.
+    /// On one line while it fits, dropping what a reviewer needs least first — rounds, then the
+    /// stack, then the diff counts — because a chip line that wraps on a phone pushes the next
+    /// pull request off the screen. Never the draft tag: a draft cannot be merged. At the
+    /// accessibility sizes nothing fits on one line anyway, so the chips stack instead of being
+    /// dropped: a larger text size must not mean less information.
     @ViewBuilder
     private var chips: some View {
         if dynamicTypeSize.isAccessibilitySize {
             VStack(alignment: .leading, spacing: 6) {
-                chipItems(draft: true, stack: true, rounds: true)
+                chipItems(stack: true, rounds: true)
                 diffCounts
             }
         } else {
             ViewThatFits(in: .horizontal) {
-                chipLine(draft: true, stack: true, rounds: true)
-                chipLine(draft: true, stack: true, rounds: false)
-                chipLine(draft: true, stack: false, rounds: false)
-                chipLine(draft: false, stack: false, rounds: false)
+                chipLine(stack: true, rounds: true, counts: true)
+                chipLine(stack: true, rounds: false, counts: true)
+                chipLine(stack: false, rounds: false, counts: true)
+                chipLine(stack: false, rounds: false, counts: false)
             }
         }
     }
 
-    private func chipLine(draft: Bool, stack: Bool, rounds: Bool) -> some View {
+    private func chipLine(stack: Bool, rounds: Bool, counts: Bool) -> some View {
         HStack(spacing: 6) {
-            chipItems(draft: draft, stack: stack, rounds: rounds)
+            chipItems(stack: stack, rounds: rounds)
             Spacer(minLength: 4)
-            diffCounts
+            if counts { diffCounts }
         }
     }
 
     @ViewBuilder
-    private func chipItems(draft: Bool, stack: Bool, rounds showsRounds: Bool) -> some View {
+    private func chipItems(stack: Bool, rounds showsRounds: Bool) -> some View {
         ProvenanceChip(actor: row.author, size: chipSize, tint: trackRecord?.chipColor)
 
         if hasSession {
@@ -185,7 +186,7 @@ struct PhoneInboxRow: View {
                 .animation(reduceMotion ? nil : .snappy, value: status.text)
         }
 
-        if draft, row.isDraft {
+        if row.isDraft {
             ChipView(text: String(localized: "Draft"), color: Theme.textMuted, size: chipSize)
         }
 

@@ -139,12 +139,16 @@ public protocol SyncStoring: Sendable {
     func fetchInbox(filter: InboxFilter) async throws -> [PullRequestSummary]
     /// Reads the ids of every cached pull request — the "after the prune" side.
     func pullRequestIDs() async throws -> Set<String>
+    /// Reads the ids of the cached pull requests whose stored files are not their head commit's.
+    func pullRequestIDsWithOutdatedDetail() async throws -> Set<String>
     /// Stores a detail fetch.
     func savePullRequestDetail(_ detail: PullRequestDetail) async throws
     /// Reads a review draft.
     func fetchDraft(prID: String) async throws -> ReviewDraft?
-    /// Deletes a review draft after it has been submitted.
-    func deleteDraft(prID: String) async throws
+    /// Takes a submitted review out of its draft, keeping what was written since it was queued.
+    func deleteSentDraft(_ sent: ReviewDraft) async throws
+    /// Makes waiting rows due at once, chosen by their stored error code.
+    func makeOutboxItemsDue(where isDue: @escaping @Sendable (String) -> Bool) async throws
     /// Claims the outbox rows that are due, moving them out of `pending` in the same
     /// transaction so two overlapping drains cannot send the same mutation twice.
     func claimReadyOutboxItems(now: Date, limit: Int) async throws -> [OutboxItem]

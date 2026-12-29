@@ -232,6 +232,21 @@ final class DeviceFlowTests: XCTestCase {
         }
     }
 
+    func testARefreshDuringAnOutageOrAThrottleStaysRetryable() async throws {
+        for status in [429, 503] {
+            let transport = MockTransport()
+            await transport.route("/login/oauth/access_token", Fixture.response(json: "{}", status: status))
+            let refresher = TokenRefresher(clientID: clientID, transport: transport)
+            do {
+                _ = try await refresher.refresh(refreshToken: "ghr_old")
+                XCTFail("expected the refresh to fail")
+            } catch let error as GitHubError {
+                XCTAssertEqual(error, .server(status: status, message: "{}"))
+                XCTAssertTrue(error.isRetryable)
+            }
+        }
+    }
+
     // MARK: - Token store and provider
 
     func testInMemoryTokenStoreRoundTrip() async throws {

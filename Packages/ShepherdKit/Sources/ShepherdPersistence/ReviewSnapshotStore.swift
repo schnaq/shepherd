@@ -43,8 +43,8 @@ extension DatabaseManager {
     ///   - prID: The pull request's node id.
     ///   - reviewedHeadOid: The head commit the review was made against.
     ///   - reviewedAt: When the review was submitted.
-    /// - Returns: `true` when a row was written; `false` when the pull request is gone or has
-    ///   no cached files to snapshot.
+    /// - Returns: `true` when a row was written; `false` when the pull request is gone, has no
+    ///   cached files to snapshot, or its cached files are known to be another head's.
     /// - Throws: A `DatabaseError` when the transaction cannot be committed.
     @discardableResult
     public func captureReviewSnapshot(
@@ -56,8 +56,13 @@ extension DatabaseManager {
         return try await writer.write { db in
             let exists = try Bool.fetchOne(
                 db,
-                sql: "SELECT EXISTS(SELECT 1 FROM pull_requests WHERE id = ?)",
-                arguments: [prID]
+                sql: """
+                    SELECT EXISTS(
+                        SELECT 1 FROM pull_requests
+                        WHERE id = ? AND (detailHeadRefOid IS NULL OR detailHeadRefOid = ?)
+                    )
+                    """,
+                arguments: [prID, reviewedHeadOid]
             ) ?? false
             guard exists else { return false }
             let files = try ChangedFileRecord

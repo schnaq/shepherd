@@ -344,8 +344,19 @@ public struct PullRequestDetail: Sendable, Codable, Hashable, Identifiable {
     /// amendment), or `nil` when the read was not made or failed — which the store treats as
     /// "unknown" and keeps what it last read, like ``conversation``.
     public var viewedOnGitHub: Set<String>?
+    /// The head commit ``files`` belong to. The ``summary``'s for a detail as it was fetched; a
+    /// stored one can lag behind it, because the sweep writes a new head on the row before the
+    /// files of that head arrive. Empty when the store does not know.
+    public var filesHeadRefOid: String
+
+    /// Whether ``files`` are not the ones of the ``summary``'s head commit, so a verdict, a merge
+    /// or an inline comment pinned to that head would be about a diff nobody was shown.
+    public var showsFilesOfAnotherHead: Bool {
+        !files.isEmpty && filesHeadRefOid != summary.headRefOid
+    }
 
     /// Creates a detail record.
+    /// - Parameter filesHeadRefOid: The head commit `files` belong to, or `nil` for the summary's.
     public init(
         summary: PullRequestSummary,
         bodyMarkdown: String = "",
@@ -356,7 +367,8 @@ public struct PullRequestDetail: Sendable, Codable, Hashable, Identifiable {
         checks: [CheckRun] = [],
         closingIssues: [LinkedIssueReference] = [],
         conversation: PullRequestConversation? = nil,
-        viewedOnGitHub: Set<String>? = nil
+        viewedOnGitHub: Set<String>? = nil,
+        filesHeadRefOid: String? = nil
     ) {
         self.summary = summary
         self.bodyMarkdown = bodyMarkdown
@@ -368,6 +380,7 @@ public struct PullRequestDetail: Sendable, Codable, Hashable, Identifiable {
         self.closingIssues = closingIssues
         self.conversation = conversation
         self.viewedOnGitHub = viewedOnGitHub
+        self.filesHeadRefOid = filesHeadRefOid ?? summary.headRefOid
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -381,6 +394,7 @@ public struct PullRequestDetail: Sendable, Codable, Hashable, Identifiable {
         case closingIssues
         case conversation
         case viewedOnGitHub
+        case filesHeadRefOid
     }
 
     /// Decodes a detail record, tolerating every list being absent.
@@ -408,6 +422,8 @@ public struct PullRequestDetail: Sendable, Codable, Hashable, Identifiable {
             forKey: .conversation
         )
         viewedOnGitHub = try container.decodeIfPresent(Set<String>.self, forKey: .viewedOnGitHub)
+        filesHeadRefOid = try container.decodeIfPresent(String.self, forKey: .filesHeadRefOid)
+            ?? summary.headRefOid
     }
 
     /// `PullRequestDetail` shares the identity of its ``summary``.

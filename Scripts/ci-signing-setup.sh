@@ -34,7 +34,7 @@
 #
 # ── What it writes ────────────────────────────────────────────────────────────────────────────
 #
-#   $RUNNER_TEMP/signing_identity        the certificate's SHA-1, for CODESIGN_IDENTITY
+#   $RUNNER_TEMP/signing_identity        the certificate's SHA-1, for (IOS_)CODESIGN_IDENTITY
 #   $RUNNER_TEMP/orig-default-keychain   what the default keychain was, so it can be restored
 #   $RUNNER_TEMP/profile_name            the installed profile's name, for PROVISIONING_PROFILE
 #   $RUNNER_TEMP/profile_paths           every copy it installed, one per line, for `cleanup`

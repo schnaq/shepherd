@@ -305,7 +305,8 @@ public struct TokenRefresher: Sendable {
     /// - Parameter refreshToken: The refresh token from the previous ``TokenSet``.
     /// - Returns: The renewed credential, including a new refresh token.
     /// - Throws: ``GitHubError/tokenRefreshFailed(message:)`` when GitHub refuses; the user
-    ///   then has to sign in again.
+    ///   then has to sign in again. ``GitHubError/server(status:message:)`` for an outage or a
+    ///   throttle, which say nothing about the refresh token, so the caller tries again.
     public func refresh(refreshToken: String) async throws -> TokenSet {
         guard let url = URL(string: "/login/oauth/access_token", relativeTo: webBaseURL)?
             .absoluteURL
@@ -330,9 +331,10 @@ public struct TokenRefresher: Sendable {
         )
         let response = try await transport.data(for: request)
         guard response.isSuccess else {
-            throw GitHubError.tokenRefreshFailed(
-                message: String(decoding: response.body, as: UTF8.self)
-            )
+            let message = String(decoding: response.body, as: UTF8.self)
+            throw response.statusCode >= 500 || RateLimitPolicy.isRateLimit(response)
+                ? GitHubError.server(status: response.statusCode, message: message)
+                : GitHubError.tokenRefreshFailed(message: message)
         }
         let payload: AccessTokenResponseDTO
         do {

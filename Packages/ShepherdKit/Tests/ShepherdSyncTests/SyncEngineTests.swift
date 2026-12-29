@@ -154,6 +154,33 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(detailRequests.count, 2)
     }
 
+    func testADetailFetchThatFailedAfterAPushIsRepeatedByTheNextSweep() async throws {
+        let github = MockGitHub()
+        let pushed = SyncFixtures.summary(id: "PR_1", number: 1, headRefOid: "head-2")
+        await github.setSearchResults([
+            [SyncFixtures.summary(id: "PR_1", number: 1, headRefOid: "head-1")], [pushed], [pushed], [pushed],
+        ])
+        let store = try DatabaseManager.inMemory()
+        let engine = makeEngine(github: github, store: store)
+        try await engine.syncNow()
+
+        // The row takes the new head; its files stay the old head's.
+        await github.setDetailError(.transport(message: "gone"))
+        try await engine.syncNow()
+        let behind = try await store.fetchPullRequestDetail(id: "PR_1")
+        XCTAssertEqual(behind?.summary.headRefOid, "head-2")
+        XCTAssertEqual(behind?.filesHeadRefOid, "head-1")
+
+        // Nothing changed on GitHub since, and the detail is fetched all the same — once.
+        await github.setDetailError(nil)
+        try await engine.syncNow()
+        try await engine.syncNow()
+        let caughtUp = try await store.fetchPullRequestDetail(id: "PR_1")
+        XCTAssertEqual(caughtUp?.filesHeadRefOid, "head-2")
+        let detailRequests = await github.detailRequests
+        XCTAssertEqual(detailRequests.count, 3)
+    }
+
     func testDetailFetchesAreChunkedByTheConcurrencyLimit() async throws {
         let github = MockGitHub()
         let summaries = (1...7).map { SyncFixtures.summary(id: "PR_\($0)", number: $0) }
